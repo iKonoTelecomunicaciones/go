@@ -8,8 +8,10 @@ package matrix
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +21,7 @@ import (
 
 	"github.com/rs/xid"
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/exerrors"
 
 	mautrix "github.com/iKonoTelecomunicaciones/go"
 	"github.com/iKonoTelecomunicaciones/go/bridgev2"
@@ -27,21 +29,44 @@ import (
 
 var _ http.RoundTripper = (*ProvLogin)(nil)
 
+const maxClientHTTPResponseSize = 10 * 1024 * 1024
+
+func decodeGzippedClientHTTPResponse(body io.Reader, resp *bridgev2.LoginClientHTTPResponse) error {
+	decoder := jsontext.NewDecoder(body)
+	err := json.UnmarshalDecode(decoder, resp)
+	if err != nil {
+		return err
+	}
+	gzipBody, err := gzip.NewReader(io.MultiReader(bytes.NewReader(decoder.UnreadBuffer()), body))
+	if err != nil {
+		return err
+	}
+	resp.Body, err = io.ReadAll(io.LimitReader(gzipBody, maxClientHTTPResponseSize+1))
+	if err != nil {
+		return err
+	} else if len(resp.Body) > maxClientHTTPResponseSize {
+		return errors.New("decompressed body is too large")
+	}
+	return nil
+}
+
 func (prov *ProvisioningAPI) PostLoginClientHTTP(w http.ResponseWriter, r *http.Request) {
 	log := zerolog.Ctx(r.Context())
-	loginID := r.PathValue("loginProcessID")
 	txnID := r.PathValue("txnID")
 	reqID := r.PathValue("reqID")
-	prov.loginsLock.RLock()
-	login, ok := prov.logins[loginID]
-	prov.loginsLock.RUnlock()
-	if !ok {
-		log.Warn().Str("login_id", loginID).Msg("Login not found")
-		mautrix.MNotFound.WithMessage("Login not found").Write(w)
+	login := prov.getLogin(w, r, true)
+	if login == nil {
 		return
 	}
+	// Bypass the size limit set in auth middleware, because the client HTTP response may be large.
+	body := http.MaxBytesReader(w, exerrors.Must(r.GetBody()), maxClientHTTPResponseSize)
 	var resp bridgev2.LoginClientHTTPResponse
-	err := json.NewDecoder(r.Body).Decode(&resp)
+	var err error
+	if r.Header.Get("Content-Type") == bridgev2.ClientHTTPResponseGzipContentType {
+		err = decodeGzippedClientHTTPResponse(body, &resp)
+	} else {
+		err = json.UnmarshalRead(body, &resp)
+	}
 	if err != nil {
 		log.Err(err).Msg("Failed to decode request body")
 		mautrix.MNotJSON.WithMessage("Failed to decode request body").Write(w)
@@ -52,9 +77,12 @@ func (prov *ProvisioningAPI) PostLoginClientHTTP(w http.ResponseWriter, r *http.
 	}
 	var currentStep *bridgev2.LoginStep
 	var stepWaitChan chan struct{}
+	var stepResult *stepExecutionResult
 	err = login.step.WithLock(func(sm *stepManager) error {
 		if sm.err != nil {
 			return sm.err
+		} else if reqID == sm.cancelledHTTP {
+			return bridgev2.ErrLoginStepCancelled
 		}
 		currentStep = sm.next
 		if sm.prev != nil && sm.prev.TxnID == txnID && sm.prev.StepID == reqID && sm.prev.Type == bridgev2.LoginStepTypeClientHTTP {
@@ -75,6 +103,7 @@ func (prov *ProvisioningAPI) PostLoginClientHTTP(w http.ResponseWriter, r *http.
 					Int("header_count", len(resp.Headers)).
 					Int("body_length", len(resp.Body)).
 					Str("error_msg", resp.Error).
+					Str("used_fingerprint", resp.Fingerprint).
 					Msg("Submitted client HTTP response")
 			default:
 				return fmt.Errorf("pendingHTTP channel unexpectedly didn't accept response")
@@ -86,14 +115,15 @@ func (prov *ProvisioningAPI) PostLoginClientHTTP(w http.ResponseWriter, r *http.
 				Msg("Client HTTP response was already submitted, ignoring new data")
 		}
 		stepWaitChan = sm.wait
+		stepResult = sm.stepResult
 		return nil
 	})
 	if errors.Is(err, errReturnCurrentStep) {
-		exhttp.WriteJSONResponse(w, http.StatusOK, &RespSubmitLogin{LoginID: login.ID, LoginStep: currentStep})
+		writeLoginStep(w, r, login.ID, currentStep)
 		return
 	} else if err != nil {
 		log.Err(err).Msg("Client HTTP step rejected in pre-validation")
-		RespondWithError(w, err, "Internal error in login step validation")
+		respondWithLoginError(w, err, "Internal error in login step validation")
 		return
 	}
 	select {
@@ -103,25 +133,45 @@ func (prov *ProvisioningAPI) PostLoginClientHTTP(w http.ResponseWriter, r *http.
 		w.WriteHeader(499)
 		return
 	}
-	nextStep, err := login.step.GetNext()
+	var nextStep *bridgev2.LoginStep
+	login.step.WithNonErroringLock(func(sm *stepManager) {
+		nextStep, err = sm.next, sm.err
+		if err == nil && stepResult != nil && errors.Is(stepResult.err, bridgev2.ErrLoginStepCancelled) {
+			err = bridgev2.ErrLoginStepCancelled
+		}
+	})
 	// Check the actual error before checking if the context expired, because if there was an
 	// error, then we already deleted the login session, which canceled the context.
 	if err != nil {
 		log.Err(err).Str("req_id", reqID).Msg("Client HTTP step failed")
-		RespondWithError(w, err, "Internal error in login step")
+		respondWithLoginError(w, err, "Internal error in login step")
 	} else if login.Ctx.Err() != nil && nextStep != nil && nextStep.Type != bridgev2.LoginStepTypeComplete {
 		if errors.Is(login.Ctx.Err(), context.DeadlineExceeded) {
-			ErrLoginTimedOut.Write(w)
+			bridgev2.ErrLoginTimedOut.Write(w)
 		} else {
-			ErrLoginCancelled.Write(w)
+			bridgev2.ErrLoginCancelled.Write(w)
 		}
 	} else {
-		exhttp.WriteJSONResponse(w, http.StatusOK, &RespSubmitLogin{LoginID: login.ID, LoginStep: nextStep})
+		log.Debug().
+			Object("next_step", nextStep).
+			Msg("Returning next login step from client HTTP response")
+		writeLoginStep(w, r, login.ID, nextStep)
 	}
+}
+
+func (p *ProvLogin) SetFingerprint(fingerprint string) {
+	p.HTTPLock.Lock()
+	defer p.HTTPLock.Unlock()
+	p.fingerprint = fingerprint
 }
 
 func (p *ProvLogin) RoundTrip(req *http.Request) (*http.Response, error) {
 	log := zerolog.Ctx(req.Context()).With().Str("login_id", p.ID).Logger()
+	upgrade := req.Header.Get("Upgrade") == "websocket" &&
+		req.Header.Get("Connection") == "Upgrade"
+	if upgrade && (!p.websocketEnabled || req.Method != http.MethodGet || req.URL.Scheme != "https") {
+		return nil, fmt.Errorf("client WebSocket upgrade is not supported")
+	}
 	var body []byte
 	if req.Body != nil {
 		var err error
@@ -131,14 +181,29 @@ func (p *ProvLogin) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, fmt.Errorf("failed to read request body: %w", err)
 		}
 	}
-	if !p.HTTPLock.TryLock() {
-		return nil, fmt.Errorf("illegal client HTTP request: another request already in progress")
-	}
+	p.HTTPLock.Lock()
 	defer p.HTTPLock.Unlock()
+	var streamID string
+	var stream *loginClientStream
+	if upgrade {
+		var err error
+		streamID, stream, err = p.newClientStream()
+		if err != nil {
+			return nil, err
+		}
+	}
+	streamOpened := false
+	defer func() {
+		if stream != nil && !streamOpened {
+			_ = stream.Close()
+		}
+	}()
 	ch := make(chan *bridgev2.LoginClientHTTPResponse, 1)
 	err := p.step.WithLock(func(sm *stepManager) error {
 		if sm.err != nil {
 			return fmt.Errorf("login is errored: %w", sm.err)
+		} else if errors.Is(context.Cause(req.Context()), bridgev2.ErrLoginStepCancelled) {
+			return bridgev2.ErrLoginStepCancelled
 		}
 		if !sm.started {
 			return fmt.Errorf("illegal client HTTP request: no ongoing step")
@@ -155,11 +220,15 @@ func (p *ProvLogin) RoundTrip(req *http.Request) (*http.Response, error) {
 			StepID: reqID,
 			TxnID:  txnID,
 			ClientHTTPParams: &bridgev2.LoginClientHTTPParams{
-				RequestID: reqID,
-				Method:    req.Method,
-				URL:       req.URL.String(),
-				Headers:   req.Header,
-				Body:      body,
+				RequestID:   reqID,
+				StreamID:    streamID,
+				Method:      req.Method,
+				URL:         req.URL.String(),
+				Headers:     req.Header,
+				Body:        body,
+				Fingerprint: p.fingerprint,
+
+				AcceptsGzipResponse: p.acceptsGzipResponse,
 			},
 		}
 		sm.pendingHTTP = ch
@@ -185,13 +254,22 @@ func (p *ProvLogin) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	var resp *bridgev2.LoginClientHTTPResponse
+	var streamDone <-chan struct{}
+	if stream != nil {
+		streamDone = stream.done
+	}
 	select {
 	case resp = <-ch:
 		// yay
+	case <-streamDone:
+		return nil, fmt.Errorf("client WebSocket closed during upgrade")
 	case <-p.Ctx.Done():
 		log.Warn().Msg("Login context cancelled during client HTTP request")
 		return nil, fmt.Errorf("login context cancelled during client HTTP request: %w", p.Ctx.Err())
 	case <-req.Context().Done():
+		if errors.Is(context.Cause(req.Context()), bridgev2.ErrLoginStepCancelled) {
+			return nil, bridgev2.ErrLoginStepCancelled
+		}
 		log.Warn().Err(req.Context().Err()).Msg("Client HTTP request canceled")
 		p.CancelCtx()
 		return nil, req.Context().Err()
@@ -199,14 +277,36 @@ func (p *ProvLogin) RoundTrip(req *http.Request) (*http.Response, error) {
 	if resp.Error != "" {
 		return nil, errors.New(ErrorFromClientPrefix + resp.Error)
 	}
+	responseBody := io.NopCloser(bytes.NewReader(resp.Body))
+	contentLength := int64(len(resp.Body))
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		if stream == nil || resp.StreamID != streamID || len(resp.Body) != 0 {
+			return nil, fmt.Errorf("invalid client WebSocket upgrade response")
+		}
+		if _, err = stream.waitConn(req.Context()); err != nil {
+			if errors.Is(context.Cause(req.Context()), bridgev2.ErrLoginStepCancelled) {
+				return nil, bridgev2.ErrLoginStepCancelled
+			} else if req.Context().Err() != nil {
+				p.CancelCtx()
+			}
+			return nil, err
+		}
+		stream.opening.Stop()
+		responseBody = stream
+		contentLength = -1
+		streamOpened = true
+	} else if resp.StreamID != "" {
+		return nil, fmt.Errorf("unexpected stream ID in client HTTP response")
+	}
 	if resp.Headers == nil {
 		resp.Headers = make(http.Header)
-	} else {
-		for key, values := range resp.Headers {
+	}
+	for _, headers := range []http.Header{resp.Headers, resp.Trailers} {
+		for key, values := range headers {
 			canon := http.CanonicalHeaderKey(key)
 			if canon != key {
-				resp.Headers[canon] = append(resp.Headers[canon], values...)
-				delete(resp.Headers, key)
+				headers[canon] = append(headers[canon], values...)
+				delete(headers, key)
 			}
 		}
 	}
@@ -220,8 +320,9 @@ func (p *ProvLogin) RoundTrip(req *http.Request) (*http.Response, error) {
 		Proto:         ClientHTTPProto,
 		ProtoMajor:    1,
 		Header:        resp.Headers,
-		Body:          io.NopCloser(bytes.NewReader(resp.Body)),
-		ContentLength: int64(len(resp.Body)),
+		Trailer:       resp.Trailers,
+		Body:          responseBody,
+		ContentLength: contentLength,
 		Request: &http.Request{
 			Method: req.Method,
 			URL:    finalURL,

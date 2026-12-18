@@ -8,7 +8,7 @@ package event
 
 import (
 	"cmp"
-	"encoding/json"
+	jsonv1 "encoding/json"
 	"strings"
 	"time"
 
@@ -59,7 +59,7 @@ func (rt RoomTag) Name() string {
 type Tag = TagMetadata
 
 type TagMetadata struct {
-	Order json.Number `json:"order,omitempty"`
+	Order jsonv1.Number `json:"order,omitempty,omitzero"`
 
 	MauDoublePuppetSource string `json:"fi.mau.double_puppet_source,omitempty"`
 }
@@ -89,7 +89,7 @@ type MarkedUnreadEventContent struct {
 }
 
 type BeeperMuteEventContent struct {
-	MutedUntil int64 `json:"muted_until,omitempty"`
+	MutedUntil int64 `json:"muted_until,omitzero"`
 }
 
 func (bmec *BeeperMuteEventContent) IsMuted() bool {
@@ -122,7 +122,7 @@ func (bmec *BeeperMuteEventContent) GetMuteDuration() time.Duration {
 type StoredPerMessageProfileTrigger struct {
 	Prefix      string `json:"prefix,omitempty"`
 	Suffix      string `json:"suffix,omitempty"`
-	KeepTrigger bool   `json:"keep_trigger,omitempty"`
+	KeepTrigger bool   `json:"keep_trigger,omitzero"`
 }
 
 type StoredPerMessageProfile struct {
@@ -131,7 +131,7 @@ type StoredPerMessageProfile struct {
 }
 
 type PerMessageProfilesEventContent struct {
-	DefaultProfileID *string `json:"default_profile_id,omitempty"`
+	DefaultProfileID *string `json:"default_profile_id,omitzero"`
 
 	Profiles []*StoredPerMessageProfile `json:"profiles,omitempty"`
 }
@@ -166,7 +166,9 @@ func (spec *PerMessageProfilesEventContent) GetByID(id string) *BeeperPerMessage
 	}
 	for _, profile := range spec.Profiles {
 		if profile != nil && profile.ID == id {
-			return &profile.BeeperPerMessageProfile
+			profileCopy := profile.BeeperPerMessageProfile
+			profileCopy.HasFallback = false
+			return &profileCopy
 		}
 	}
 	return nil
@@ -187,9 +189,13 @@ func (spec *PerMessageProfilesEventContent) Match(input string) (string, *Beeper
 				if !trigger.KeepTrigger {
 					input = input[len(trigger.Prefix) : len(input)-len(trigger.Suffix)]
 				}
-				return input, &profile.BeeperPerMessageProfile
+				profileCopy := profile.BeeperPerMessageProfile
+				profileCopy.HasFallback = false
+				return input, &profileCopy
 			}
 		}
 	}
 	return input, nil
 }
+
+type ProfileAnnotationsEventContent map[id.UserID]ExtensibleTextContainer

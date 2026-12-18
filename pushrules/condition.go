@@ -7,7 +7,7 @@
 package pushrules
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/tidwall/gjson"
 	"go.mau.fi/util/glob"
+	"go.mau.fi/util/ptr"
 
 	"github.com/iKonoTelecomunicaciones/go/event"
 	"github.com/iKonoTelecomunicaciones/go/id"
@@ -63,9 +64,9 @@ type PushCondition struct {
 	// The dot-separated field of the event to match. Only applicable if kind is EventMatch.
 	Key string `json:"key,omitempty"`
 	// The glob-style pattern to match the field against. Only applicable if kind is EventMatch.
-	Pattern string `json:"pattern,omitempty"`
+	Pattern *string `json:"pattern,omitzero"`
 	// The exact value to match the field against. Only applicable if kind is EventPropertyIs or EventPropertyContains.
-	Value any `json:"value,omitempty"`
+	Value any `json:"value,omitzero"`
 	// The condition that needs to be fulfilled for RoomMemberCount-type conditions.
 	// A decimal integer optionally prefixed by ==, <, >, >= or <=. Prefix "==" is assumed if no prefix found.
 	MemberCountCondition string `json:"is,omitempty"`
@@ -133,7 +134,7 @@ func hackyNestedGet(data map[string]any, path []string) (any, bool) {
 	return hackyNestedGet(data, path[1:])
 }
 
-func stringifyForPushCondition(val interface{}) string {
+func stringifyForPushCondition(val any) string {
 	// Implement MSC3862 to allow matching any type of field
 	// https://github.com/matrix-org/matrix-spec-proposals/pull/3862
 	switch typedVal := val.(type) {
@@ -227,8 +228,7 @@ func (cond *PushCondition) matchValue(evt *event.Event) bool {
 
 	switch cond.Kind {
 	case KindEventMatch, KindRelatedEventMatch, KindUnstableRelatedEventMatch:
-		pattern := glob.CompileWithImplicitContains(cond.Pattern)
-		//lint:ignore SA4023 defensive nil check kept in case glob.CompileWithImplicitContains starts returning nil again
+		pattern := glob.CompileWithImplicitContains(ptr.Val(cond.Pattern))
 		if pattern == nil {
 			return false
 		}

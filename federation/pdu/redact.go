@@ -4,8 +4,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//go:build goexperiment.jsonv2
-
 package pdu
 
 import (
@@ -81,7 +79,7 @@ func RedactContent(eventType string, content jsontext.Value, roomVersion id.Room
 	case "m.room.history_visibility":
 		return filteredObject(content, "history_visibility")
 	case "m.room.redaction":
-		if roomVersion.RedactsInContent() {
+		if roomVersion.UpdatedRedactionRules() {
 			return filteredObject(content, "redacts")
 		}
 		return emptyObject
@@ -98,14 +96,13 @@ func RedactContent(eventType string, content jsontext.Value, roomVersion id.Room
 func (pdu *PDU) Redact(roomVersion id.RoomVersion) *PDU {
 	pdu.Unknown = nil
 	pdu.Unsigned = nil
+	pdu.Sticky = nil
 	if roomVersion.UpdatedRedactionRules() {
 		pdu.DeprecatedPrevState = nil
 		pdu.DeprecatedOrigin = nil
 		pdu.DeprecatedMembership = nil
 	}
-	if pdu.Type != "m.room.redaction" || roomVersion.RedactsInContent() {
-		pdu.Redacts = nil
-	}
+	pdu.Redacts = nil
 	pdu.Content = RedactContent(pdu.Type, pdu.Content, roomVersion)
 	return pdu
 }

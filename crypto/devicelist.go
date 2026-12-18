@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -22,13 +23,14 @@ import (
 )
 
 var (
-	ErrMismatchingDeviceID   = errors.New("mismatching device ID in parameter and keys object")
-	ErrMismatchingUserID     = errors.New("mismatching user ID in parameter and keys object")
-	ErrMismatchingSigningKey = errors.New("received update for device with different signing key")
-	ErrNoSigningKeyFound     = errors.New("didn't find ed25519 signing key")
-	ErrNoIdentityKeyFound    = errors.New("didn't find curve25519 identity key")
-	ErrInvalidKeySignature   = errors.New("invalid signature on device keys")
-	ErrUserNotTracked        = errors.New("user is not tracked")
+	ErrMismatchingDeviceID    = errors.New("mismatching device ID in parameter and keys object")
+	ErrMismatchingUserID      = errors.New("mismatching user ID in parameter and keys object")
+	ErrMismatchingSigningKey  = errors.New("received update for device with different signing key")
+	ErrMismatchingIdentityKey = errors.New("received update for device with different identity key")
+	ErrNoSigningKeyFound      = errors.New("didn't find ed25519 signing key")
+	ErrNoIdentityKeyFound     = errors.New("didn't find curve25519 identity key")
+	ErrInvalidKeySignature    = errors.New("invalid signature on device keys")
+	ErrUserNotTracked         = errors.New("user is not tracked")
 )
 
 // Deprecated: use variables prefixed with Err
@@ -251,7 +253,8 @@ func (mach *OlmMachine) FetchKeys(ctx context.Context, users []id.UserID, includ
 			newDevice, err := mach.validateDevice(userID, deviceID, deviceKeys, existing)
 			if err != nil {
 				log.Error().Err(err).Msg("Failed to validate device")
-			} else if newDevice != nil {
+			}
+			if newDevice != nil {
 				newDevices[deviceID] = newDevice
 				mach.storeDeviceSelfSignatures(ctx, userID, deviceID, resp)
 				if !existed {
@@ -293,8 +296,13 @@ func (mach *OlmMachine) FetchKeys(ctx context.Context, users []id.UserID, includ
 			mach.OnDevicesChanged(ctx, userID)
 		}
 	}
-	for userID := range req.DeviceKeys {
-		log.Warn().Stringer("user_id", userID).Msg("Didn't get any keys for user")
+	missingUsers := slices.Collect(maps.Keys(req.DeviceKeys))
+	if len(missingUsers) > 0 {
+		err = mach.CryptoStore.IncrementTrackedUsersErrorCount(ctx, missingUsers)
+		log.Warn().
+			Array("user_ids", exzerolog.ArrayOfStringers(missingUsers)).
+			AnErr("error_count_save_error", err).
+			Msg("Didn't get any keys for user")
 	}
 
 	mach.storeCrossSigningKeys(ctx, resp.MasterKeys, resp.DeviceKeys)
@@ -349,10 +357,12 @@ func (mach *OlmMachine) validateDevice(userID id.UserID, deviceID id.DeviceID, d
 		return nil, ErrNoIdentityKeyFound
 	}
 
-	// Changing identity keys is allowed as long as the object is signed by the signing key,
-	// though in practice no implementation rotates its identity keys currently.
 	if existing != nil && existing.SigningKey != signingKey {
+		existing.Trust = id.TrustStateDeviceKeyMismatch
 		return existing, fmt.Errorf("%w (expected %s, got %s)", ErrMismatchingSigningKey, existing.SigningKey, signingKey)
+	} else if existing != nil && existing.IdentityKey != identityKey {
+		existing.Trust = id.TrustStateDeviceKeyMismatch
+		return existing, fmt.Errorf("%w (expected %s, got %s)", ErrMismatchingIdentityKey, existing.IdentityKey, identityKey)
 	}
 
 	ok, err := signatures.VerifySignatureJSON(deviceKeys, userID, deviceID.String(), signingKey)
@@ -373,7 +383,7 @@ func (mach *OlmMachine) validateDevice(userID id.UserID, deviceID id.DeviceID, d
 
 	// This trust state doesn't matter much as most trust happens through cross-signing, but preserve it anyway.
 	trust := id.TrustStateUnset
-	if existing != nil {
+	if existing != nil && existing.Trust != id.TrustStateDeviceKeyMismatch {
 		trust = existing.Trust
 	}
 	return &id.Device{

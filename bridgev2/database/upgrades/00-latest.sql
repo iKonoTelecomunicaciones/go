@@ -1,4 +1,4 @@
--- v0 -> v29 (compatible with v9+): Latest revision
+-- v0 -> v36 (compatible with v9+): Latest revision
 CREATE TABLE "user" (
 	bridge_id       TEXT NOT NULL,
 	mxid            TEXT NOT NULL,
@@ -49,6 +49,7 @@ CREATE TABLE portal (
 	name_is_custom  BOOLEAN NOT NULL DEFAULT false,
 	in_space        BOOLEAN NOT NULL,
 	message_request BOOLEAN NOT NULL DEFAULT false,
+	user_blocked    BOOLEAN NOT NULL DEFAULT false,
 	room_type       TEXT    NOT NULL,
 	disappear_type  TEXT,
 	disappear_timer BIGINT,
@@ -65,6 +66,7 @@ CREATE TABLE portal (
 		ON DELETE SET NULL ON UPDATE CASCADE
 );
 CREATE UNIQUE INDEX portal_bridge_mxid_idx ON portal (bridge_id, mxid);
+CREATE INDEX portal_blocked_idx ON portal (bridge_id, receiver) WHERE user_blocked = true;
 CREATE INDEX portal_parent_idx ON portal (bridge_id, parent_id, parent_receiver);
 
 CREATE TABLE ghost (
@@ -125,6 +127,8 @@ CREATE TABLE message (
 	CONSTRAINT message_txn_id_unique UNIQUE (bridge_id, room_receiver, send_txn_id)
 );
 CREATE INDEX message_room_idx ON message (bridge_id, room_id, room_receiver);
+CREATE INDEX message_room_timestamp_idx ON message (bridge_id, room_id, room_receiver, timestamp);
+CREATE INDEX message_thread_root_idx ON message (bridge_id, room_receiver, thread_root_id);
 
 CREATE TABLE disappearing_message (
 	bridge_id    TEXT   NOT NULL,
@@ -181,6 +185,8 @@ CREATE TABLE user_portal (
 	in_space        BOOLEAN NOT NULL,
 	preferred       BOOLEAN NOT NULL,
 	last_read       BIGINT,
+	muted_until     BIGINT,
+	tag             TEXT,
 
 	PRIMARY KEY (bridge_id, user_mxid, login_id, portal_id, portal_receiver),
 	CONSTRAINT user_portal_user_login_fkey FOREIGN KEY (bridge_id, login_id)
@@ -231,4 +237,14 @@ CREATE TABLE public_media (
 	expiry    BIGINT,
 
 	PRIMARY KEY (bridge_id, public_id)
+);
+
+CREATE TABLE encrypted_direct_media (
+	bridge_id   TEXT NOT NULL,
+	media_id    TEXT NOT NULL,
+	floe_key    TEXT,
+	floe_header TEXT,
+	handled_at  BIGINT,
+
+	PRIMARY KEY (bridge_id, media_id)
 );

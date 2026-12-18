@@ -8,7 +8,7 @@ package federation
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +29,7 @@ type ResolvedServerName struct {
 	HostHeader string    `json:"host_header"`
 	IPPort     []string  `json:"ip_port"`
 	Expires    time.Time `json:"expires"`
+	FetchedAt  time.Time `json:"fetched_at"`
 }
 
 type ResolveServerNameOpts struct {
@@ -57,6 +58,7 @@ func ResolveServerName(ctx context.Context, serverName string, opts ...*ResolveS
 		HostHeader: serverName,
 		IPPort:     []string{serverName},
 		Expires:    time.Now().Add(24 * time.Hour),
+		FetchedAt:  time.Now(),
 	}
 	hostname, port, ok := ParseServerName(serverName)
 	if !ok {
@@ -130,8 +132,8 @@ func parseCacheControl(resp *http.Response) time.Duration {
 	if cc == "" {
 		return 0
 	}
-	parts := strings.Split(cc, ",")
-	for _, part := range parts {
+	parts := strings.SplitSeq(cc, ",")
+	for part := range parts {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 1)
 		switch kv[0] {
 		case "no-cache", "no-store":
@@ -169,6 +171,8 @@ func RequestWellKnown(ctx context.Context, cli *http.Client, hostname string) (*
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("failed to prepare request: %w", err)
 	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", mautrix.DefaultUserAgent+" (.well-known fetcher)")
 	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("failed to send request: %w", err)
@@ -180,7 +184,7 @@ func RequestWellKnown(ctx context.Context, cli *http.Client, hostname string) (*
 		return nil, time.Time{}, fmt.Errorf("response too large: %d bytes", resp.ContentLength)
 	}
 	var respData RespWellKnown
-	err = json.NewDecoder(io.LimitReader(resp.Body, mautrix.WellKnownMaxSize)).Decode(&respData)
+	err = json.UnmarshalRead(io.LimitReader(resp.Body, mautrix.WellKnownMaxSize), &respData)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("failed to decode response: %w", err)
 	} else if respData.Server == "" {
@@ -194,5 +198,5 @@ func RequestWellKnown(ctx context.Context, cli *http.Client, hostname string) (*
 	} else if cacheDuration > MaxCacheDuration {
 		cacheDuration = MaxCacheDuration
 	}
-	return &respData, time.Now().Add(24 * time.Hour), nil
+	return &respData, time.Now().Add(cacheDuration), nil
 }

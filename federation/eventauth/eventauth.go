@@ -4,13 +4,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//go:build goexperiment.jsonv2
-
 package eventauth
 
 import (
-	"encoding/json"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -145,7 +143,7 @@ func Authorize(
 			return fmt.Errorf("%w (%d)", ErrInvalidRoomIDLength, len(evt.RoomID))
 		} else if createEvts, err := getEvents([]id.EventID{id.EventID("$" + evt.RoomID[1:])}); err != nil {
 			return fmt.Errorf("%w: %w", ErrFailedToGetCreateEvent, err)
-		} else if len(createEvts) != 1 {
+		} else if len(createEvts) != 1 || createEvts[0] == nil {
 			return fmt.Errorf("%w (%s)", ErrCreateEventNotFound, evt.RoomID)
 		} else if isRejected(createEvts[0]) {
 			return ErrRejectedCreateEvent
@@ -656,7 +654,7 @@ func authorizePowerLevels(roomVersion id.RoomVersion, evt, createEvt *pdu.PDU, a
 	if senderPLPtr == nil {
 		senderPLPtr = parsePythonInt(gjson.GetBytes(oldPL.Content, "users_default"))
 		if senderPLPtr == nil {
-			senderPLPtr = ptr.Ptr(0)
+			senderPLPtr = new(0)
 		}
 	}
 	for _, key := range []string{"users_default", "events_default", "state_default", "ban", "redact", "kick", "invite"} {
@@ -697,7 +695,7 @@ func allowPowerChangeMap(roomVersion id.RoomVersion, maxVal int, path, ownID str
 		if err == nil && ownID != "" && key.Str != ownID {
 			parsedOldVal := parseIntWithVersion(roomVersion, value)
 			parsedNewVal := parseIntWithVersion(roomVersion, newVal)
-			if *parsedOldVal >= maxVal && *parsedOldVal != *parsedNewVal {
+			if parsedOldVal != nil && *parsedOldVal >= maxVal && (parsedNewVal == nil || *parsedOldVal != *parsedNewVal) {
 				err = fmt.Errorf("%w: can't change users.%s from %s to %s with sender level %d", ErrInvalidUserPowerChange, key.Str, stringifyForError(value), stringifyForError(newVal), maxVal)
 			}
 		}
@@ -809,7 +807,7 @@ func parseIntWithVersion(roomVersion id.RoomVersion, val gjson.Result) *int {
 		if val.Type != gjson.Number {
 			return nil
 		}
-		return ptr.Ptr(int(val.Int()))
+		return new(int(val.Int()))
 	}
 	return parsePythonInt(val)
 }
@@ -817,11 +815,11 @@ func parseIntWithVersion(roomVersion id.RoomVersion, val gjson.Result) *int {
 func parsePythonInt(val gjson.Result) *int {
 	switch val.Type {
 	case gjson.True:
-		return ptr.Ptr(1)
+		return new(1)
 	case gjson.False:
-		return ptr.Ptr(0)
+		return new(0)
 	case gjson.Number:
-		return ptr.Ptr(int(val.Int()))
+		return new(int(val.Int()))
 	case gjson.String:
 		// strconv.Atoi accepts signs as well as leading zeroes, so we just need to trim spaces beforehand
 		num, err := strconv.Atoi(strings.TrimSpace(val.Str))

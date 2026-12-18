@@ -1,15 +1,13 @@
 package mautrix
 
 import (
-	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"maps"
-	"reflect"
 	"slices"
 	"strconv"
-	"strings"
 
-	"github.com/tidwall/gjson"
+	"go.mau.fi/util/exmaps"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
 
@@ -130,7 +128,7 @@ type RespRedactUserEvents struct {
 
 // RespMediaConfig is the JSON response for https://spec.matrix.org/v1.4/client-server-api/#get_matrixmediav3config
 type RespMediaConfig struct {
-	UploadSize int64 `json:"m.upload.size,omitempty"`
+	UploadSize int64 `json:"m.upload.size,omitzero"`
 }
 
 // RespMediaUpload is the JSON response for https://spec.matrix.org/v1.2/client-server-api/#post_matrixmediav3upload
@@ -141,13 +139,13 @@ type RespMediaUpload struct {
 // RespCreateMXC is the JSON response for https://spec.matrix.org/v1.7/client-server-api/#post_matrixmediav1create
 type RespCreateMXC struct {
 	ContentURI      id.ContentURI      `json:"content_uri"`
-	UnusedExpiresAt jsontime.UnixMilli `json:"unused_expires_at,omitempty"`
+	UnusedExpiresAt jsontime.UnixMilli `json:"unused_expires_at,omitzero"`
 
 	UnstableUploadURL string `json:"com.beeper.msc3870.upload_url,omitempty"`
 
 	// Beeper extensions for uploading unique media only once
 	BeeperUniqueID    string             `json:"com.beeper.unique_id,omitempty"`
-	BeeperCompletedAt jsontime.UnixMilli `json:"com.beeper.completed_at,omitempty"`
+	BeeperCompletedAt jsontime.UnixMilli `json:"com.beeper.completed_at,omitzero"`
 }
 
 // RespPreviewURL is the JSON response for https://spec.matrix.org/v1.2/client-server-api/#get_matrixmediav3preview_url
@@ -155,10 +153,10 @@ type RespPreviewURL = event.LinkPreview
 
 // RespUserInteractive is the JSON response for https://spec.matrix.org/v1.2/client-server-api/#user-interactive-authentication-api
 type RespUserInteractive struct {
-	Flows     []UIAFlow                `json:"flows,omitempty"`
-	Params    map[AuthType]interface{} `json:"params,omitempty"`
-	Session   string                   `json:"session,omitempty"`
-	Completed []string                 `json:"completed,omitempty"`
+	Flows     []UIAFlow        `json:"flows,omitempty"`
+	Params    map[AuthType]any `json:"params,omitempty"`
+	Session   string           `json:"session,omitempty"`
+	Completed []string         `json:"completed,omitempty"`
 
 	ErrCode string `json:"errcode,omitempty"`
 	Error   string `json:"error,omitempty"`
@@ -185,14 +183,12 @@ type RespUserDisplayName struct {
 
 type RespUserProfile struct {
 	DisplayName string         `json:"displayname,omitempty"`
-	AvatarURL   id.ContentURI  `json:"avatar_url,omitempty"`
-	Extra       map[string]any `json:"-"`
+	AvatarURL   id.ContentURI  `json:"avatar_url,omitzero"`
+	Extra       map[string]any `json:",embed,unknown"`
 }
 
-type marshalableUserProfile RespUserProfile
-
-func (r *RespUserProfile) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, &r.Extra)
+func (r *RespUserProfile) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	err := json.UnmarshalDecode(dec, &r.Extra)
 	if err != nil {
 		return err
 	}
@@ -206,24 +202,6 @@ func (r *RespUserProfile) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (r *RespUserProfile) MarshalJSON() ([]byte, error) {
-	if len(r.Extra) == 0 {
-		return json.Marshal((*marshalableUserProfile)(r))
-	}
-	marshalMap := maps.Clone(r.Extra)
-	if r.DisplayName != "" {
-		marshalMap["displayname"] = r.DisplayName
-	} else {
-		delete(marshalMap, "displayname")
-	}
-	if !r.AvatarURL.IsEmpty() {
-		marshalMap["avatar_url"] = r.AvatarURL.String()
-	} else {
-		delete(marshalMap, "avatar_url")
-	}
-	return json.Marshal(marshalMap)
-}
-
 type RespSearchUserDirectory struct {
 	Limited bool                  `json:"limited"`
 	Results []*UserDirectoryEntry `json:"results"`
@@ -234,8 +212,8 @@ type UserDirectoryEntry struct {
 	UserID id.UserID `json:"user_id"`
 }
 
-func (r *UserDirectoryEntry) UnmarshalJSON(data []byte) error {
-	err := r.RespUserProfile.UnmarshalJSON(data)
+func (r *UserDirectoryEntry) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	err := r.RespUserProfile.UnmarshalJSONFrom(dec)
 	if err != nil {
 		return err
 	}
@@ -245,18 +223,20 @@ func (r *UserDirectoryEntry) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (r *UserDirectoryEntry) MarshalJSON() ([]byte, error) {
-	if r.Extra == nil {
-		r.Extra = make(map[string]any)
+func (r *UserDirectoryEntry) MarshalJSONTo(enc *jsontext.Encoder) error {
+	profile := r.RespUserProfile
+	profile.Extra = maps.Clone(r.Extra)
+	if profile.Extra == nil {
+		profile.Extra = make(map[string]any, 1)
 	}
-	r.Extra["user_id"] = r.UserID.String()
-	return r.RespUserProfile.MarshalJSON()
+	profile.Extra["user_id"] = r.UserID
+	return json.MarshalEncode(enc, &profile)
 }
 
 type RespMutualRooms struct {
 	Joined    []id.RoomID `json:"joined"`
 	NextBatch string      `json:"next_batch,omitempty"`
-	Count     int         `json:"count,omitempty"`
+	Count     int         `json:"count,omitzero"`
 }
 
 type RespRoomSummary struct {
@@ -281,7 +261,7 @@ type RespRegister struct {
 	UserID      id.UserID   `json:"user_id"`
 
 	RefreshToken string `json:"refresh_token,omitempty"`
-	ExpiresInMS  int64  `json:"expires_in_ms,omitempty"`
+	ExpiresInMS  int64  `json:"expires_in_ms,omitzero"`
 
 	// Deprecated: homeserver should be parsed from the user ID
 	HomeServer string `json:"home_server,omitempty"`
@@ -298,10 +278,8 @@ type RespLoginFlows struct {
 
 func (rlf *RespLoginFlows) FirstFlowOfType(flowTypes ...AuthType) *LoginFlow {
 	for _, flow := range rlf.Flows {
-		for _, flowType := range flowTypes {
-			if flow.Type == flowType {
-				return &flow
-			}
+		if slices.Contains(flowTypes, flow.Type) {
+			return &flow
 		}
 	}
 	return nil
@@ -316,10 +294,10 @@ type RespLogin struct {
 	AccessToken string           `json:"access_token"`
 	DeviceID    id.DeviceID      `json:"device_id"`
 	UserID      id.UserID        `json:"user_id"`
-	WellKnown   *ClientWellKnown `json:"well_known,omitempty"`
+	WellKnown   *ClientWellKnown `json:"well_known,omitzero"`
 
 	RefreshToken string `json:"refresh_token,omitempty"`
-	ExpiresInMS  int64  `json:"expires_in_ms,omitempty"`
+	ExpiresInMS  int64  `json:"expires_in_ms,omitzero"`
 }
 
 // RespLogout is the JSON response for https://spec.matrix.org/v1.2/client-server-api/#post_matrixclientv3logout
@@ -330,14 +308,19 @@ type RespCreateRoom struct {
 	RoomID id.RoomID `json:"room_id"`
 }
 
+// RespUpgradeRoom is the JSON response for https://spec.matrix.org/v1.16/client-server-api/#post_matrixclientv3roomsroomidupgrade
+type RespUpgradeRoom struct {
+	ReplacementRoom id.RoomID `json:"replacement_room"`
+}
+
 type RespMembers struct {
 	Chunk []*event.Event `json:"chunk"`
 }
 
 type LazyLoadSummary struct {
 	Heroes             []id.UserID `json:"m.heroes,omitempty"`
-	JoinedMemberCount  *int        `json:"m.joined_member_count,omitempty"`
-	InvitedMemberCount *int        `json:"m.invited_member_count,omitempty"`
+	JoinedMemberCount  *int        `json:"m.joined_member_count,omitzero"`
+	InvitedMemberCount *int        `json:"m.invited_member_count,omitzero"`
 }
 
 func (lls *LazyLoadSummary) IsZero() bool {
@@ -372,7 +355,7 @@ func (sel SyncEventsList) IsZero() bool {
 
 type SyncTimeline struct {
 	SyncEventsList
-	Limited   bool   `json:"limited,omitempty"`
+	Limited   bool   `json:"limited,omitzero"`
 	PrevBatch string `json:"prev_batch,omitempty"`
 }
 
@@ -416,8 +399,8 @@ func (dl DeviceLists) IsZero() bool {
 }
 
 type OTKCount struct {
-	Curve25519       int `json:"curve25519,omitempty"`
-	SignedCurve25519 int `json:"signed_curve25519,omitempty"`
+	Curve25519       int `json:"curve25519,omitzero"`
+	SignedCurve25519 int `json:"signed_curve25519,omitzero"`
 
 	// For appservice OTK counts only: the user ID in question
 	UserID   id.UserID   `json:"-"`
@@ -431,30 +414,30 @@ func (oc OTKCount) IsZero() bool {
 type SyncLeftRoom struct {
 	Summary    LazyLoadSummary `json:"summary,omitzero"`
 	State      SyncEventsList  `json:"state,omitzero"`
-	StateAfter *SyncEventsList `json:"state_after,omitempty"`
+	StateAfter *SyncEventsList `json:"state_after,omitzero"`
 	Timeline   SyncTimeline    `json:"timeline,omitzero"`
 }
 
 type BeeperInboxPreviewEvent struct {
 	EventID   id.EventID         `json:"event_id"`
 	Timestamp jsontime.UnixMilli `json:"origin_server_ts"`
-	Event     *event.Event       `json:"event,omitempty"`
+	Event     *event.Event       `json:"event,omitzero"`
 }
 
 type SyncJoinedRoom struct {
 	Summary     LazyLoadSummary `json:"summary,omitzero"`
 	State       SyncEventsList  `json:"state,omitzero"`
-	StateAfter  *SyncEventsList `json:"state_after,omitempty"`
+	StateAfter  *SyncEventsList `json:"state_after,omitzero"`
 	Timeline    SyncTimeline    `json:"timeline,omitzero"`
 	Ephemeral   SyncEventsList  `json:"ephemeral,omitzero"`
 	AccountData SyncEventsList  `json:"account_data,omitzero"`
 	Sticky      SyncEventsList  `json:"msc4354_sticky,omitzero"`
 
-	UnreadNotifications *UnreadNotificationCounts `json:"unread_notifications,omitempty"`
+	UnreadNotifications *UnreadNotificationCounts `json:"unread_notifications,omitzero"`
 	// https://github.com/matrix-org/matrix-spec-proposals/pull/2654
-	MSC2654UnreadCount *int `json:"org.matrix.msc2654.unread_count,omitempty"`
+	MSC2654UnreadCount *int `json:"org.matrix.msc2654.unread_count,omitzero"`
 	// Beeper extension
-	BeeperInboxPreview *BeeperInboxPreviewEvent `json:"com.beeper.inbox.preview,omitempty"`
+	BeeperInboxPreview *BeeperInboxPreviewEvent `json:"com.beeper.inbox.preview,omitzero"`
 }
 
 type UnreadNotificationCounts struct {
@@ -463,11 +446,43 @@ type UnreadNotificationCounts struct {
 }
 
 type SyncInvitedRoom struct {
-	State SyncEventsList `json:"invite_state"`
+	State     SyncEventsList `json:"invite_state"`
+	FullState SyncEventsList `json:"state,omitzero"`
+}
+
+func mergeStates(stripped, full SyncEventsList) []*event.Event {
+	if len(full.Events) == 0 {
+		return stripped.Events
+	}
+	type typeKeyTuple struct {
+		evtType  string
+		stateKey string
+	}
+	existingFullState := make(exmaps.Set[typeKeyTuple], len(full.Events))
+	bestState := make([]*event.Event, 0, len(stripped.Events))
+	for _, ev := range full.Events {
+		existingFullState.Add(typeKeyTuple{evtType: ev.Type.Type, stateKey: ev.GetStateKey()})
+		bestState = append(bestState, ev)
+	}
+	for _, ev := range stripped.Events {
+		if !existingFullState.Has(typeKeyTuple{evtType: ev.Type.Type, stateKey: ev.GetStateKey()}) {
+			bestState = append(bestState, ev)
+		}
+	}
+	return bestState
+}
+
+func (sir *SyncInvitedRoom) BestState() []*event.Event {
+	return mergeStates(sir.State, sir.FullState)
 }
 
 type SyncKnockedRoom struct {
-	State SyncEventsList `json:"knock_state"`
+	State     SyncEventsList `json:"knock_state"`
+	FullState SyncEventsList `json:"state,omitzero"`
+}
+
+func (skr *SyncKnockedRoom) BestState() []*event.Event {
+	return mergeStates(skr.State, skr.FullState)
 }
 
 type RespTurnServer struct {
@@ -480,6 +495,12 @@ type RespTurnServer struct {
 type RespRTCTransports struct {
 	RTCTransports []*RTCTransport `json:"rtc_transports"`
 }
+
+type RespRTCLivekitGetToken struct {
+	JWT string `json:"jwt"`
+}
+
+type RespRTCLivekitDelegateDelayedLeave struct{}
 
 type RTCTransportType string
 
@@ -508,7 +529,7 @@ type RespUploadKeys struct {
 }
 
 type RespQueryKeys struct {
-	Failures        map[string]interface{}                   `json:"failures,omitempty"`
+	Failures        map[string]any                           `json:"failures,omitempty"`
 	DeviceKeys      map[id.UserID]map[id.DeviceID]DeviceKeys `json:"device_keys"`
 	MasterKeys      map[id.UserID]CrossSigningKeys           `json:"master_keys"`
 	SelfSigningKeys map[id.UserID]CrossSigningKeys           `json:"self_signing_keys"`
@@ -516,12 +537,12 @@ type RespQueryKeys struct {
 }
 
 type RespClaimKeys struct {
-	Failures    map[string]interface{}                                `json:"failures,omitempty"`
+	Failures    map[string]any                                        `json:"failures,omitempty"`
 	OneTimeKeys map[id.UserID]map[id.DeviceID]map[id.KeyID]OneTimeKey `json:"one_time_keys"`
 }
 
 type RespUploadSignatures struct {
-	Failures map[string]interface{} `json:"failures,omitempty"`
+	Failures map[string]any `json:"failures,omitempty"`
 }
 
 type RespKeyChanges struct {
@@ -548,74 +569,22 @@ type RespBeeperBatchSend struct {
 	EventIDs []id.EventID `json:"event_ids"`
 }
 
+type Capabilities struct {
+	RoomVersions              *CapRoomVersions              `json:"m.room_versions,omitzero"`
+	ChangePassword            *CapBooleanTrue               `json:"m.change_password,omitzero"`
+	SetDisplayname            *CapBooleanTrue               `json:"m.set_displayname,omitzero"`
+	SetAvatarURL              *CapBooleanTrue               `json:"m.set_avatar_url,omitzero"`
+	ThreePIDChanges           *CapBooleanTrue               `json:"m.3pid_changes,omitzero"`
+	GetLoginToken             *CapBooleanTrue               `json:"m.get_login_token,omitzero"`
+	WebPush                   *CapWebPush                   `json:"org.matrix.msc4174.webpush,omitzero"`
+	UnstableAccountModeration *CapUnstableAccountModeration `json:"uk.timedout.msc4323,omitzero"`
+
+	Custom map[string]any `json:",embed,unknown"`
+}
+
 // RespCapabilities is the JSON response for https://spec.matrix.org/v1.3/client-server-api/#get_matrixclientv3capabilities
 type RespCapabilities struct {
-	RoomVersions              *CapRoomVersions              `json:"m.room_versions,omitempty"`
-	ChangePassword            *CapBooleanTrue               `json:"m.change_password,omitempty"`
-	SetDisplayname            *CapBooleanTrue               `json:"m.set_displayname,omitempty"`
-	SetAvatarURL              *CapBooleanTrue               `json:"m.set_avatar_url,omitempty"`
-	ThreePIDChanges           *CapBooleanTrue               `json:"m.3pid_changes,omitempty"`
-	GetLoginToken             *CapBooleanTrue               `json:"m.get_login_token,omitempty"`
-	UnstableAccountModeration *CapUnstableAccountModeration `json:"uk.timedout.msc4323,omitempty"`
-
-	Custom map[string]interface{} `json:"-"`
-}
-
-type serializableRespCapabilities RespCapabilities
-
-func (rc *RespCapabilities) UnmarshalJSON(data []byte) error {
-	res := gjson.GetBytes(data, "capabilities")
-	if !res.Exists() || !res.IsObject() {
-		return nil
-	}
-	if res.Index > 0 {
-		data = data[res.Index : res.Index+len(res.Raw)]
-	} else {
-		data = []byte(res.Raw)
-	}
-	err := json.Unmarshal(data, (*serializableRespCapabilities)(rc))
-	if err != nil {
-		return err
-	}
-	err = json.Unmarshal(data, &rc.Custom)
-	if err != nil {
-		return err
-	}
-	// Remove non-custom capabilities from the custom map so that they don't get overridden when serializing back
-	for _, field := range reflect.VisibleFields(reflect.TypeOf(rc).Elem()) {
-		jsonTag := strings.Split(field.Tag.Get("json"), ",")[0]
-		if jsonTag != "-" && jsonTag != "" {
-			delete(rc.Custom, jsonTag)
-		}
-	}
-	return nil
-}
-
-func (rc *RespCapabilities) MarshalJSON() ([]byte, error) {
-	marshalableCopy := make(map[string]interface{}, len(rc.Custom))
-	val := reflect.ValueOf(rc).Elem()
-	for _, field := range reflect.VisibleFields(val.Type()) {
-		jsonTag := strings.Split(field.Tag.Get("json"), ",")[0]
-		if jsonTag != "-" && jsonTag != "" {
-			fieldVal := val.FieldByIndex(field.Index)
-			if !fieldVal.IsNil() {
-				marshalableCopy[jsonTag] = fieldVal.Interface()
-			}
-		}
-	}
-	if rc.Custom != nil {
-		for key, value := range rc.Custom {
-			marshalableCopy[key] = value
-		}
-	}
-	var buf bytes.Buffer
-	buf.WriteString(`{"capabilities":`)
-	err := json.NewEncoder(&buf).Encode(marshalableCopy)
-	if err != nil {
-		return nil, err
-	}
-	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	Capabilities *Capabilities `json:"capabilities"`
 }
 
 type CapBoolean struct {
@@ -635,6 +604,22 @@ type CapBooleanFalse CapBoolean
 // IsEnabled returns true if the capability is enabled explicitly. If it's not specified, this returns false.
 func (cb *CapBooleanFalse) IsEnabled() bool {
 	return cb != nil && cb.Enabled
+}
+
+type CapWebPush struct {
+	Enabled  bool   `json:"enabled"`
+	VAPIDKey string `json:"vapid,omitempty"`
+}
+
+func (cb *CapWebPush) IsEnabled() bool {
+	return cb != nil && cb.Enabled
+}
+
+func (cb *CapWebPush) GetVAPIDKey() string {
+	if cb == nil {
+		return ""
+	}
+	return cb.VAPIDKey
 }
 
 type CapRoomVersionStability string
@@ -763,7 +748,13 @@ type RespGetRelations struct {
 	Chunk          []*event.Event `json:"chunk"`
 	NextBatch      string         `json:"next_batch,omitempty"`
 	PrevBatch      string         `json:"prev_batch,omitempty"`
-	RecursionDepth int            `json:"recursion_depth,omitempty"`
+	RecursionDepth int            `json:"recursion_depth,omitzero"`
+}
+
+// RespGetThreads is the JSON response for https://spec.matrix.org/v1.16/client-server-api/#get_matrixclientv1roomsroomidthreads
+type RespGetThreads struct {
+	Chunk     []*event.Event `json:"chunk"`
+	NextBatch string         `json:"next_batch,omitempty"`
 }
 
 // RespSuspended is the response body for https://github.com/matrix-org/matrix-spec-proposals/pull/4323
@@ -778,7 +769,7 @@ type RespLocked struct {
 
 type ConnectionInfo struct {
 	IP        string             `json:"ip,omitempty"`
-	LastSeen  jsontime.UnixMilli `json:"last_seen,omitempty"`
+	LastSeen  jsontime.UnixMilli `json:"last_seen"`
 	UserAgent string             `json:"user_agent,omitempty"`
 }
 
@@ -822,5 +813,9 @@ type SearchResultGroup struct {
 type SearchResult struct {
 	Rank    float64      `json:"rank"`
 	Event   *event.Event `json:"result"`
-	Context *RespContext `json:"context,omitempty"`
+	Context *RespContext `json:"context,omitzero"`
+}
+
+type RespPushers struct {
+	Pushers []Pusher `json:"pushers"`
 }

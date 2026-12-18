@@ -24,8 +24,8 @@ import (
 	"go.mau.fi/util/dbutil"
 	_ "go.mau.fi/util/dbutil/litestream"
 	"go.mau.fi/util/exbytes"
+	"go.mau.fi/util/exos"
 	"go.mau.fi/util/exsync"
-	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/random"
 	"golang.org/x/sync/semaphore"
 
@@ -77,14 +77,21 @@ type Connector struct {
 
 	doublePuppetIntents *exsync.Map[id.UserID, *appservice.IntentAPI]
 
+	messageStatusQueues     map[id.EventID]*exsync.Queue[messageStatusRequest]
+	messageStatusQueuesLock sync.Mutex
+
 	deterministicEventIDServer string
+	BridgeStateVersion         any
 
 	MediaConfig             mautrix.RespMediaConfig
 	SpecVersions            *mautrix.RespVersions
-	SpecCaps                *mautrix.RespCapabilities
+	SpecCaps                *mautrix.Capabilities
 	specCapsLock            sync.Mutex
 	Capabilities            *bridgev2.MatrixCapabilities
 	IgnoreUnsupportedServer bool
+	MaxDownloadSize         int64
+	MaxMemoryDownloadSize   int64
+	CreateTemp              exos.CreateTempFunc
 
 	EventProcessor *appservice.EventProcessor
 
@@ -110,6 +117,7 @@ var (
 	_ bridgev2.MatrixConnectorWithNameDisambiguation     = (*Connector)(nil)
 	_ bridgev2.MatrixConnectorWithURLPreviews            = (*Connector)(nil)
 	_ bridgev2.MatrixConnectorWithAnalytics              = (*Connector)(nil)
+	_ bridgev2.MatrixConnectorWithEventSizeLimit         = (*Connector)(nil)
 )
 
 func NewConnector(cfg *bridgeconfig.Config) *Connector {
@@ -117,9 +125,17 @@ func NewConnector(cfg *bridgeconfig.Config) *Connector {
 	c.Config = cfg
 	c.userIDRegex = cfg.MakeUserIDRegex("(.+)")
 	c.MediaConfig.UploadSize = 50 * 1024 * 1024
+	c.MaxDownloadSize = 2 * 1024 * 1024 * 1024
+	c.MaxMemoryDownloadSize = 100 * 1024 * 1024
+	if cfg.Matrix.MaxDownloadSize > 0 {
+		c.MaxDownloadSize = cfg.Matrix.MaxDownloadSize
+		c.MaxMemoryDownloadSize = cfg.Matrix.MaxDownloadSize
+	}
 	c.uploadSema = semaphore.NewWeighted(c.MediaConfig.UploadSize + 1)
+	c.CreateTemp = exos.CreateTemp
 	c.Capabilities = &bridgev2.MatrixCapabilities{}
 	c.doublePuppetIntents = exsync.NewMap[id.UserID, *appservice.IntentAPI]()
+	c.messageStatusQueues = make(map[id.EventID]*exsync.Queue[messageStatusRequest])
 	return c
 }
 
@@ -128,6 +144,7 @@ func (br *Connector) Init(bridge *bridgev2.Bridge) {
 	br.Log = &bridge.Log
 	br.StateStore = sqlstatestore.NewSQLStateStore(bridge.DB.Database, dbutil.ZeroLogger(br.Log.With().Str("db_section", "matrix_state").Logger()), false)
 	br.AS = br.Config.MakeAppService()
+	br.AS.IntentCacheSize = 2048
 	br.AS.Log = bridge.Log
 	br.AS.StateStore = br.StateStore
 	br.EventProcessor = appservice.NewEventProcessor(br.AS)
@@ -153,7 +170,11 @@ func (br *Connector) Init(bridge *bridgev2.Bridge) {
 		event.StateTombstone,
 		event.StateBeeperDisappearingTimer,
 		event.BeeperDeleteChat,
+		event.BeeperBlockUser,
 		event.BeeperAcceptMessageRequest,
+		event.AccountDataMarkedUnread,
+		event.AccountDataRoomTags,
+		event.AccountDataBeeperMute,
 	} {
 		br.EventProcessor.On(evtType, br.handleRoomEvent)
 	}
@@ -404,6 +425,9 @@ func (br *Connector) ensureConnection(ctx context.Context) error {
 	if br.Config.Homeserver.Software == bridgeconfig.SoftwareHungry && !br.SpecVersions.Supports(mautrix.BeeperFeatureHungry) {
 		br.Log.WithLevel(zerolog.FatalLevel).Msg("The config claims the homeserver is hungryserv, but the /versions response didn't confirm it")
 		return ExitError{18}
+	} else if br.Config.Backfill.Queue.AnyEnabled() && !br.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending) {
+		br.Log.WithLevel(zerolog.FatalLevel).Msg("Backfill queue is enabled in the config, but the homeserver doesn't support it")
+		return ExitError{18}
 	} else if !br.SpecVersions.ContainsGreaterOrEqual(MinSpecVersion) {
 		br.Log.WithLevel(unsupportedServerLogLevel).
 			Stringer("server_supports", br.SpecVersions.GetLatest()).
@@ -436,7 +460,7 @@ func (br *Connector) ensureConnection(ctx context.Context) error {
 	return nil
 }
 
-func (br *Connector) fetchCapabilities(ctx context.Context) *mautrix.RespCapabilities {
+func (br *Connector) fetchCapabilities(ctx context.Context) *mautrix.Capabilities {
 	br.specCapsLock.Lock()
 	defer br.specCapsLock.Unlock()
 	if br.SpecCaps != nil {
@@ -447,8 +471,8 @@ func (br *Connector) fetchCapabilities(ctx context.Context) *mautrix.RespCapabil
 		br.Log.Err(err).Msg("Failed to fetch capabilities from homeserver")
 		return nil
 	}
-	br.SpecCaps = caps
-	return caps
+	br.SpecCaps = caps.Capabilities
+	return caps.Capabilities
 }
 
 func (br *Connector) fetchMediaConfig(ctx context.Context) {
@@ -507,13 +531,11 @@ func (br *Connector) UpdateBotProfile(ctx context.Context) {
 }
 
 func (br *Connector) GhostIntent(userID networkid.UserID) bridgev2.MatrixAPI {
-	return &ASIntent{
-		Matrix:    br.AS.Intent(br.FormatGhostMXID(userID)),
-		Connector: br,
-	}
+	return br.newASIntent(br.FormatGhostMXID(userID), br.AS.Intent)
 }
 
 func (br *Connector) SendBridgeStatus(ctx context.Context, state *status.BridgeState) error {
+	state.Version = br.BridgeStateVersion
 	if br.Websocket {
 		br.hasSentAnyStates = true
 		return br.AS.SendWebsocket(ctx, &appservice.WebsocketRequest{
@@ -525,14 +547,50 @@ func (br *Connector) SendBridgeStatus(ctx context.Context, state *status.BridgeS
 		if state.StateEvent == status.StateConnecting {
 			return nil
 		}
-		return state.SendHTTP(ctx, br.Config.Homeserver.StatusEndpoint, br.Config.AppService.ASToken)
+		return state.SendHTTP(ctx, br.AS.HTTPClient, br.Config.Homeserver.StatusEndpoint, br.Config.AppService.ASToken)
 	} else {
 		return nil
 	}
 }
 
+type messageStatusRequest struct {
+	ctx context.Context
+	ms  *bridgev2.MessageStatus
+	evt *bridgev2.MessageStatusEventInfo
+}
+
 func (br *Connector) SendMessageStatus(ctx context.Context, ms *bridgev2.MessageStatus, evt *bridgev2.MessageStatusEventInfo) {
-	go br.internalSendMessageStatus(ctx, ms, evt, "")
+	if evt.EventType.IsEphemeral() || evt.SourceEventID == "" {
+		return
+	}
+	br.messageStatusQueuesLock.Lock()
+	queue, running := br.messageStatusQueues[evt.SourceEventID]
+	if !running {
+		queue = exsync.NewQueue[messageStatusRequest]()
+		br.messageStatusQueues[evt.SourceEventID] = queue
+	}
+	queue.Push(messageStatusRequest{ctx: ctx, ms: ms, evt: evt})
+	br.messageStatusQueuesLock.Unlock()
+	if !running {
+		go br.sendQueuedMessageStatuses(evt.SourceEventID, queue)
+	}
+}
+
+func (br *Connector) sendQueuedMessageStatuses(eventID id.EventID, queue *exsync.Queue[messageStatusRequest]) {
+	for {
+		req, ok := queue.Pop()
+		if !ok {
+			br.messageStatusQueuesLock.Lock()
+			if queue.Len() > 0 {
+				br.messageStatusQueuesLock.Unlock()
+				continue
+			}
+			delete(br.messageStatusQueues, eventID)
+			br.messageStatusQueuesLock.Unlock()
+			return
+		}
+		br.internalSendMessageStatus(req.ctx, req.ms, req.evt, "")
+	}
 }
 
 func (br *Connector) internalSendMessageStatus(ctx context.Context, ms *bridgev2.MessageStatus, evt *bridgev2.MessageStatusEventInfo, editEvent id.EventID) id.EventID {
@@ -632,11 +690,23 @@ func (br *Connector) NewUserIntent(ctx context.Context, userID id.UserID, access
 		return nil, accessToken, err
 	}
 	br.doublePuppetIntents.Set(userID, intent)
-	return &ASIntent{Connector: br, Matrix: intent}, newToken, nil
+	return br.newASIntent(userID, br.getDoublePuppetIntent), newToken, nil
+}
+
+func (br *Connector) getDoublePuppetIntent(userID id.UserID) *appservice.IntentAPI {
+	intent, _ := br.doublePuppetIntents.Get(userID)
+	return intent
 }
 
 func (br *Connector) BotIntent() bridgev2.MatrixAPI {
-	return &ASIntent{Connector: br, Matrix: br.Bot}
+	return br.newASIntent(br.Bot.UserID, br.getBotIntent)
+}
+
+func (br *Connector) getBotIntent(userID id.UserID) *appservice.IntentAPI {
+	if userID != br.Bot.UserID {
+		panic("getBotIntent called with non-bot user ID")
+	}
+	return br.Bot
 }
 
 func (br *Connector) GetPowerLevels(ctx context.Context, roomID id.RoomID) (*event.PowerLevelsEventContent, error) {
@@ -659,7 +729,7 @@ func (br *Connector) GetStateEvent(ctx context.Context, roomID id.RoomID, eventT
 				return &event.Event{
 					Type:     event.StateJoinRules,
 					RoomID:   roomID,
-					StateKey: ptr.Ptr(""),
+					StateKey: new(""),
 					Content:  event.Content{Parsed: joinRulesContent},
 				}, nil
 			}
@@ -708,6 +778,15 @@ func (br *Connector) isEncrypted(ctx context.Context, roomID id.RoomID) (bool, e
 		return true, nil
 	}
 	return br.StateStore.IsEncrypted(ctx, roomID)
+}
+
+func (br *Connector) GetEventSizeLimit(ctx context.Context, roomID id.RoomID) int {
+	// The federation event size limit is 64 KiB. Allow around 1kb of overhead for federation stuff,
+	// plus 33% for base64 of encrypted messages.
+	if encrypted, err := br.isEncrypted(ctx, roomID); encrypted || err != nil {
+		return 48000
+	}
+	return 64000
 }
 
 func (br *Connector) BatchSend(ctx context.Context, roomID id.RoomID, req *mautrix.ReqBeeperBatchSend, extras []*bridgev2.MatrixSendExtra) (*mautrix.RespBeeperBatchSend, error) {
@@ -786,5 +865,5 @@ func (br *Connector) HandleNewlyBridgedRoom(ctx context.Context, roomID id.RoomI
 }
 
 func (br *Connector) GetURLPreview(ctx context.Context, url string) (*event.LinkPreview, error) {
-	return br.Bot.GetURLPreview(ctx, url)
+	return br.Bot.GetURLPreview(ctx, url, false)
 }

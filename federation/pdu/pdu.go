@@ -4,8 +4,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-//go:build goexperiment.jsonv2
-
 package pdu
 
 import (
@@ -53,8 +51,8 @@ var (
 
 type InternalMeta struct {
 	EventID  id.EventID     `json:"event_id,omitempty"`
-	Rejected bool           `json:"rejected,omitempty"`
-	Extra    map[string]any `json:",unknown"`
+	Rejected bool           `json:"rejected,omitzero"`
+	Extra    map[string]any `json:",embed,unknown"`
 }
 
 type PDU struct {
@@ -69,12 +67,12 @@ type PDU struct {
 	Sender         id.UserID                      `json:"sender"`
 	Signatures     map[string]map[id.KeyID]string `json:"signatures,omitzero"`
 	StateKey       *string                        `json:"state_key,omitzero"`
-	Sticky         *event.Sticky                  `json:"msc4354_sticky,omitzero"`
+	Sticky         jsontext.Value                 `json:"msc4354_sticky,omitzero"`
 	Type           string                         `json:"type"`
 	Unsigned       jsontext.Value                 `json:"unsigned,omitzero"`
 	InternalMeta   InternalMeta                   `json:"-"`
 
-	Unknown jsontext.Value `json:",unknown"`
+	Unknown jsontext.Value `json:",embed,unknown"`
 
 	// Deprecated legacy fields
 	DeprecatedPrevState  jsontext.Value `json:"prev_state,omitzero"`
@@ -87,7 +85,7 @@ var ErrPDUIsNil = errors.New("PDU is nil")
 type Hashes struct {
 	SHA256 jsonbytes.UnpaddedBytes `json:"sha256"`
 
-	Unknown jsontext.Value `json:",unknown"`
+	Unknown jsontext.Value `json:",embed,unknown"`
 }
 
 func (pdu *PDU) ToClientEvent(roomVersion id.RoomVersion) (*event.Event, error) {
@@ -114,11 +112,16 @@ func (pdu *PDU) ToClientEvent(roomVersion id.RoomVersion) (*event.Event, error) 
 		ID:        eventID,
 		RoomID:    roomID,
 		Redacts:   ptr.Val(pdu.Redacts),
-		Sticky:    pdu.Sticky,
 	}
 	err = json.Unmarshal(pdu.Content, &evt.Content)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal content: %w", err)
+	}
+	if len(pdu.Sticky) > 0 {
+		err = json.Unmarshal(pdu.Sticky, &evt.Sticky)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unmarshal sticky flag: %w", err)
+		}
 	}
 	if len(pdu.Unsigned) > 0 {
 		err = json.Unmarshal(pdu.Unsigned, &evt.Unsigned)

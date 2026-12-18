@@ -7,7 +7,8 @@
 package event
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"time"
 
 	"github.com/iKonoTelecomunicaciones/go/id"
@@ -72,24 +73,27 @@ type ReadReceipt struct {
 
 	// Extra contains any unknown fields in the read receipt event.
 	// Most servers don't allow clients to set them, so this will be empty in most cases.
-	Extra map[string]interface{}
+	Extra map[string]any
 }
 
-func (rr *ReadReceipt) UnmarshalJSON(data []byte) error {
-	// Hacky compatibility hack against crappy clients that send double-encoded read receipts.
-	// TODO is this actually needed? clients can't currently set custom content in receipts 🤔
-	if data[0] == '"' && data[len(data)-1] == '"' {
+func (rr *ReadReceipt) IsThread() bool {
+	return rr.ThreadID != "" && rr.ThreadID != ReadReceiptThreadMain
+}
+
+func (rr *ReadReceipt) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var parsed map[string]any
+	// Compatibility hack against very old read receipts sent by broken clients that broken servers accepted.
+	if dec.PeekKind() == jsontext.KindString {
 		var strData string
-		err := json.Unmarshal(data, &strData)
+		err := json.UnmarshalDecode(dec, &strData)
 		if err != nil {
 			return err
 		}
-		data = []byte(strData)
-	}
-
-	var parsed map[string]interface{}
-	err := json.Unmarshal(data, &parsed)
-	if err != nil {
+		err = json.Unmarshal([]byte(strData), &parsed, dec.Options())
+		if err != nil {
+			return err
+		}
+	} else if err := json.UnmarshalDecode(dec, &parsed); err != nil {
 		return err
 	}
 	threadID, _ := parsed["thread_id"].(string)
@@ -106,10 +110,10 @@ func (rr *ReadReceipt) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (rr ReadReceipt) MarshalJSON() ([]byte, error) {
+func (rr ReadReceipt) MarshalJSONTo(enc *jsontext.Encoder) error {
 	data := rr.Extra
 	if data == nil {
-		data = make(map[string]interface{})
+		data = make(map[string]any)
 	}
 	if rr.ThreadID != "" {
 		data["thread_id"] = rr.ThreadID
@@ -117,7 +121,7 @@ func (rr ReadReceipt) MarshalJSON() ([]byte, error) {
 	if !rr.Timestamp.IsZero() {
 		data["ts"] = rr.Timestamp.UnixMilli()
 	}
-	return json.Marshal(data)
+	return json.MarshalEncode(enc, data)
 }
 
 type Presence string
@@ -134,7 +138,7 @@ type PresenceEventContent struct {
 	Presence        Presence            `json:"presence"`
 	Displayname     string              `json:"displayname,omitempty"`
 	AvatarURL       id.ContentURIString `json:"avatar_url,omitempty"`
-	LastActiveAgo   int64               `json:"last_active_ago,omitempty"`
-	CurrentlyActive bool                `json:"currently_active,omitempty"`
+	LastActiveAgo   int64               `json:"last_active_ago,omitzero"`
+	CurrentlyActive bool                `json:"currently_active,omitzero"`
 	StatusMessage   string              `json:"status_msg,omitempty"`
 }

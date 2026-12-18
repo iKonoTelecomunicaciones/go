@@ -9,7 +9,7 @@ package status
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"maps"
@@ -32,9 +32,7 @@ type BridgeStateErrorCode string
 type BridgeStateErrorMap map[BridgeStateErrorCode]string
 
 func (bem BridgeStateErrorMap) Update(data BridgeStateErrorMap) {
-	for key, value := range data {
-		bem[key] = value
-	}
+	maps.Copy(bem, data)
 }
 
 var BridgeStateHumanErrors = make(BridgeStateErrorMap)
@@ -82,6 +80,11 @@ const (
 	UserActionRestart    BridgeStateUserAction = "RESTART"
 )
 
+const (
+	InfoKeyNotice    = "notice"
+	InfoKeyChallenge = "challenge"
+)
+
 type RemoteProfile struct {
 	Phone    string              `json:"phone,omitempty"`
 	Email    string              `json:"email,omitempty"`
@@ -89,7 +92,7 @@ type RemoteProfile struct {
 	Name     string              `json:"name,omitempty"`
 	Avatar   id.ContentURIString `json:"avatar,omitempty"`
 
-	AvatarFile *event.EncryptedFileInfo `json:"avatar_file,omitempty"`
+	AvatarFile *event.EncryptedFileInfo `json:"avatar_file,omitzero"`
 }
 
 func coalesce[T ~string](a, b T) T {
@@ -131,8 +134,13 @@ type BridgeState struct {
 	RemoteName    string                `json:"remote_name,omitempty"`
 	RemoteProfile RemoteProfile         `json:"remote_profile,omitzero"`
 
-	Reason string                 `json:"reason,omitempty"`
-	Info   map[string]interface{} `json:"info,omitempty"`
+	Version any `json:"version,omitzero"`
+
+	Reason string         `json:"reason,omitempty"`
+	Info   map[string]any `json:"info,omitempty"`
+
+	// If true, the unknown error auto-reconnect loop will not be triggered for this state.
+	BlockAutoReconnect bool `json:"-"`
 }
 
 type GlobalBridgeState struct {
@@ -163,10 +171,13 @@ func (pong BridgeState) Fill(user BridgeStateFiller) BridgeState {
 	} else {
 		pong.TTL = 21600
 	}
+	if pong.StateEvent == StateBadCredentials && pong.UserAction == "" {
+		pong.UserAction = UserActionRelogin
+	}
 	return pong
 }
 
-func (pong *BridgeState) SendHTTP(ctx context.Context, url, token string) error {
+func (pong *BridgeState) SendHTTP(ctx context.Context, cli *http.Client, url, token string) error {
 	var body []byte
 	var err error
 	if body, err = json.Marshal(&pong); err != nil {
@@ -189,7 +200,10 @@ func (pong *BridgeState) SendHTTP(ctx context.Context, url, token string) error 
 	req.Header.Set("User-Agent", mautrix.DefaultUserAgent+" (bridge state sender)")
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	if cli == nil {
+		cli = http.DefaultClient
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send request: %w", err)
 	}

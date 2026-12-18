@@ -10,7 +10,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 
@@ -20,6 +21,7 @@ import (
 	"go.mau.fi/util/exzerolog"
 
 	mautrix "github.com/iKonoTelecomunicaciones/go"
+	"github.com/iKonoTelecomunicaciones/go/crypto/canonicaljson"
 	"github.com/iKonoTelecomunicaciones/go/event"
 	"github.com/iKonoTelecomunicaciones/go/id"
 )
@@ -33,7 +35,7 @@ var (
 	NoGroupSession = ErrNoGroupSession
 )
 
-func getRawJSON[T any](content json.RawMessage, path ...string) *T {
+func getRawJSON[T any](content jsontext.Value, path ...string) *T {
 	value := gjson.GetBytes(content, exgjson.Path(path...))
 	if !value.IsObject() {
 		return nil
@@ -46,8 +48,8 @@ func getRawJSON[T any](content json.RawMessage, path ...string) *T {
 	return &result
 }
 
-func getRelatesTo(content any, plaintext json.RawMessage) *event.RelatesTo {
-	contentJSON, ok := content.(json.RawMessage)
+func getRelatesTo(content any, plaintext jsontext.Value) *event.RelatesTo {
+	contentJSON, ok := content.(jsontext.Value)
 	if ok {
 		return getRawJSON[event.RelatesTo](contentJSON, "m.relates_to")
 	}
@@ -57,13 +59,13 @@ func getRelatesTo(content any, plaintext json.RawMessage) *event.RelatesTo {
 	}
 	relatable, ok := content.(event.Relatable)
 	if ok {
-		return relatable.OptionalGetRelatesTo()
+		return relatable.OptionalGetRelatesTo().Copy()
 	}
 	return getRawJSON[event.RelatesTo](plaintext, "content", "m.relates_to")
 }
 
 func getMentions(content any) *event.Mentions {
-	contentJSON, ok := content.(json.RawMessage)
+	contentJSON, ok := content.(jsontext.Value)
 	if ok {
 		return getRawJSON[event.Mentions](contentJSON, "m.mentions")
 	}
@@ -79,10 +81,10 @@ func getMentions(content any) *event.Mentions {
 }
 
 type rawMegolmEvent struct {
-	RoomID   id.RoomID   `json:"room_id"`
-	Type     event.Type  `json:"type"`
-	StateKey *string     `json:"state_key,omitempty"`
-	Content  interface{} `json:"content"`
+	RoomID   id.RoomID  `json:"room_id"`
+	Type     event.Type `json:"type"`
+	StateKey *string    `json:"state_key,omitzero"`
+	Content  any        `json:"content"`
 }
 
 // IsShareError returns true if the error is caused by the lack of an outgoing megolm session and can be solved with OlmMachine.ShareGroupSession
@@ -115,7 +117,7 @@ func ParseMegolmMessageIndex(ciphertext []byte) (uint, error) {
 //
 // If you use the event.Content struct, make sure you pass a pointer to the struct,
 // as JSON serialization will not work correctly otherwise.
-func (mach *OlmMachine) EncryptMegolmEvent(ctx context.Context, roomID id.RoomID, evtType event.Type, content interface{}) (*event.EncryptedEventContent, error) {
+func (mach *OlmMachine) EncryptMegolmEvent(ctx context.Context, roomID id.RoomID, evtType event.Type, content any) (*event.EncryptedEventContent, error) {
 	return mach.EncryptMegolmEventWithStateKey(ctx, roomID, evtType, nil, content)
 }
 
@@ -123,7 +125,7 @@ func (mach *OlmMachine) EncryptMegolmEvent(ctx context.Context, roomID id.RoomID
 //
 // If you use the event.Content struct, make sure you pass a pointer to the struct,
 // as JSON serialization will not work correctly otherwise.
-func (mach *OlmMachine) EncryptMegolmEventWithStateKey(ctx context.Context, roomID id.RoomID, evtType event.Type, stateKey *string, content interface{}) (*event.EncryptedEventContent, error) {
+func (mach *OlmMachine) EncryptMegolmEventWithStateKey(ctx context.Context, roomID id.RoomID, evtType event.Type, stateKey *string, content any) (*event.EncryptedEventContent, error) {
 	defer mach.megolmEncryptLock.WithLock(roomID)()
 	session, err := mach.CryptoStore.GetOutboundGroupSession(ctx, roomID)
 	if err != nil {
@@ -131,7 +133,7 @@ func (mach *OlmMachine) EncryptMegolmEventWithStateKey(ctx context.Context, room
 	} else if session == nil {
 		return nil, ErrNoGroupSession
 	}
-	plaintext, err := json.Marshal(&rawMegolmEvent{
+	plaintext, err := canonicaljson.Marshal(&rawMegolmEvent{
 		RoomID:   roomID,
 		Type:     evtType,
 		StateKey: stateKey,
@@ -169,10 +171,9 @@ func (mach *OlmMachine) EncryptMegolmEventWithStateKey(ctx context.Context, room
 		MegolmCiphertext: ciphertext,
 		RelatesTo:        getRelatesTo(content, plaintext),
 
-		// These are deprecated
+		//lint:ignore SA1019 we should still send deprecated fields
+		DeviceID:  mach.Client.DeviceID,
 		SenderKey: mach.account.IdentityKey(),
-		//lint:ignore SA1019 kept for backwards compatibility with clients that still read the deprecated field
-		DeviceID: mach.Client.DeviceID,
 	}
 	if mach.MSC4392Relations && encrypted.RelatesTo != nil {
 		// When MSC4392 mode is enabled, reply and reaction metadata is stripped from the unencrypted content.
@@ -182,6 +183,8 @@ func (mach *OlmMachine) EncryptMegolmEventWithStateKey(ctx context.Context, room
 		if evtType == event.EventReaction || encrypted.RelatesTo.Type == "" {
 			encrypted.RelatesTo = nil
 		}
+	} else if encrypted.RelatesTo != nil && encrypted.RelatesTo.InReplyTo != nil && encrypted.RelatesTo.InReplyTo.BeeperQuote != nil {
+		encrypted.RelatesTo.InReplyTo.BeeperQuote = nil
 	}
 	if mach.PlaintextMentions {
 		encrypted.Mentions = getMentions(content)
@@ -247,7 +250,11 @@ func (mach *OlmMachine) ShareGroupSession(ctx context.Context, roomID id.RoomID,
 	if session == nil || session.Expired() {
 		if session, err = mach.newOutboundGroupSession(ctx, roomID); err != nil {
 			return err
+		} else if err = mach.CryptoStore.AddOutboundGroupSession(ctx, session); err != nil {
+			return fmt.Errorf("failed to store new outbound group session: %w", err)
 		}
+	} else {
+		session.Users = make(map[UserDevice]OGSState)
 	}
 	log = log.With().Str("session_id", session.ID().String()).Logger()
 	ctx = log.WithContext(ctx)
@@ -373,6 +380,21 @@ func (mach *OlmMachine) ShareGroupSession(ctx context.Context, roomID id.RoomID,
 	return mach.CryptoStore.AddOutboundGroupSession(ctx, session)
 }
 
+func (mach *OlmMachine) addMegolmSessionRecipient(ctx context.Context, device *id.Device, sessionID id.SessionID) {
+	if !mach.DisableSharedGroupSessionTracking {
+		err := mach.CryptoStore.MarkOutboundGroupSessionShared(ctx, device.UserID, device.IdentityKey, sessionID)
+		if err != nil {
+			zerolog.Ctx(ctx).Warn().
+				Err(err).
+				Stringer("target_user_id", device.UserID).
+				Stringer("target_device_id", device.DeviceID).
+				Stringer("target_identity_key", device.IdentityKey).
+				Stringer("target_session_id", sessionID).
+				Msg("Failed to mark outbound group session shared")
+		}
+	}
+}
+
 func (mach *OlmMachine) encryptAndSendGroupSession(ctx context.Context, session *OutboundGroupSession, olmSessions map[id.UserID]map[id.DeviceID]deviceSessionWrapper) error {
 	mach.olmLock.Lock()
 	defer mach.olmLock.Unlock()
@@ -393,18 +415,7 @@ func (mach *OlmMachine) encryptAndSendGroupSession(ctx context.Context, session 
 			output[deviceID] = &event.Content{Parsed: content}
 			logDevices.Str(string(deviceID), string(device.identity.IdentityKey))
 			deviceCount++
-			if !mach.DisableSharedGroupSessionTracking {
-				err := mach.CryptoStore.MarkOutboundGroupSessionShared(ctx, userID, device.identity.IdentityKey, session.id)
-				if err != nil {
-					log.Warn().
-						Err(err).
-						Stringer("target_user_id", userID).
-						Stringer("target_device_id", deviceID).
-						Stringer("target_identity_key", device.identity.IdentityKey).
-						Stringer("target_session_id", session.id).
-						Msg("Failed to mark outbound group session shared")
-				}
-			}
+			mach.addMegolmSessionRecipient(ctx, device.identity, session.ID())
 		}
 		logUsers.Dict(string(userID), logDevices)
 	}
@@ -418,7 +429,15 @@ func (mach *OlmMachine) encryptAndSendGroupSession(ctx context.Context, session 
 	return err
 }
 
-func (mach *OlmMachine) findOlmSessionsForUser(ctx context.Context, session *OutboundGroupSession, userID id.UserID, devices map[id.DeviceID]*id.Device, output map[id.DeviceID]deviceSessionWrapper, withheld map[id.DeviceID]*event.Content, missingOutput map[id.DeviceID]*id.Device) {
+func (mach *OlmMachine) findOlmSessionsForUser(
+	ctx context.Context,
+	session *OutboundGroupSession,
+	userID id.UserID,
+	devices map[id.DeviceID]*id.Device,
+	output map[id.DeviceID]deviceSessionWrapper,
+	withheld map[id.DeviceID]*event.Content,
+	missingOutput map[id.DeviceID]*id.Device,
+) {
 	for deviceID, device := range devices {
 		log := zerolog.Ctx(ctx).With().
 			Stringer("target_user_id", userID).
@@ -461,8 +480,22 @@ func (mach *OlmMachine) findOlmSessionsForUser(ctx context.Context, session *Out
 			log.Warn().Err(err).Msg("Didn't find olm session to encrypt group session")
 			if missingOutput != nil {
 				missingOutput[deviceID] = device
+			} else {
+				// This is the second pass of looking for olm sessions. If we still didn't find one,
+				// mark the device as a recipient for the megolm session so requests will be accepted.
+				mach.addMegolmSessionRecipient(ctx, device, session.ID())
+				withheld[deviceID] = &event.Content{Parsed: &event.RoomKeyWithheldEventContent{
+					RoomID:    session.RoomID,
+					Algorithm: id.AlgorithmMegolmV1,
+					SessionID: session.ID(),
+					SenderKey: mach.account.IdentityKey(),
+					Code:      event.RoomKeyWithheldNoOlmSession,
+					Reason:    "No Olm session established",
+				}}
 			}
 		} else {
+			// This shouldn't be needed, but delete it just to be safe
+			delete(withheld, deviceID)
 			output[deviceID] = deviceSessionWrapper{
 				session:  deviceSession,
 				identity: device,

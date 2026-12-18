@@ -114,9 +114,9 @@ func (mach *OlmMachine) SendRoomKeyRequest(ctx context.Context, roomID id.RoomID
 			Body: event.RequestedKeyInfo{
 				Algorithm: id.AlgorithmMegolmV1,
 				RoomID:    roomID,
-				//lint:ignore SA1019 kept for backwards compatibility with clients that still read the deprecated field
-				SenderKey: senderKey,
 				SessionID: sessionID,
+				//lint:ignore SA1019 we should still send deprecated fields
+				SenderKey: senderKey,
 			},
 			RequestID:          requestID,
 			RequestingDeviceID: mach.Client.DeviceID,
@@ -231,7 +231,7 @@ func (mach *OlmMachine) rejectKeyRequest(ctx context.Context, rejection KeyShare
 }
 
 // sendToOneDevice sends a to-device event to a single device.
-func (mach *OlmMachine) sendToOneDevice(ctx context.Context, userID id.UserID, deviceID id.DeviceID, eventType event.Type, content interface{}) error {
+func (mach *OlmMachine) sendToOneDevice(ctx context.Context, userID id.UserID, deviceID id.DeviceID, eventType event.Type, content any) error {
 	_, err := mach.Client.SendToDevice(ctx, eventType, &mautrix.ReqSendToDevice{
 		Messages: map[id.UserID]map[id.DeviceID]*event.Content{
 			userID: {

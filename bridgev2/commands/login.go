@@ -8,7 +8,8 @@ package commands
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"html"
 	"net/url"
@@ -64,7 +65,7 @@ func fnLogin(ce *Event) {
 			return
 		}
 		reauth = ce.Bridge.GetCachedUserLoginByID(networkid.UserLoginID(ce.Args[0]))
-		if reauth == nil {
+		if reauth == nil || reauth.UserMXID != ce.User.MXID {
 			ce.Reply("Login `%s` not found", ce.Args[0])
 			return
 		}
@@ -136,7 +137,7 @@ func fnLogin(ce *Event) {
 		ce.Reply("Failed to start login: %v", err)
 		return
 	}
-	ce.Log.Debug().Any("first_step", nextStep).Msg("Created login process")
+	ce.Log.Debug().Object("first_step", nextStep).Msg("Created login process")
 
 	nextStep = checkLoginCommandDirectParams(ce, login, nextStep)
 	if nextStep != nil {
@@ -222,11 +223,22 @@ type userInputLoginCommandState struct {
 func (uilcs *userInputLoginCommandState) promptNext(ce *Event) {
 	field := uilcs.RemainingFields[0]
 	parts := []string{fmt.Sprintf("Please enter your %s", field.Name)}
-	if field.Description != "" {
-		parts = append(parts, field.Description)
+	if field.Description.Text != "" {
+		parts = append(parts, field.Description.Text)
 	}
 	if len(field.Options) > 0 {
-		parts = append(parts, fmt.Sprintf("Options: `%s`", strings.Join(field.Options, "`, `")))
+		opts := make([]string, len(field.Options))
+		for i, opt := range field.Options {
+			if opt.Label.Text == "" || opt.Label.Text == opt.Value {
+				opts[i] = fmt.Sprintf("`%s`", opt.Value)
+			} else {
+				opts[i] = fmt.Sprintf("`%s` (%s)", opt.Value, opt.Label.Text)
+			}
+		}
+		parts = append(parts, fmt.Sprintf("Options: %s", strings.Join(opts, ", ")))
+	}
+	if field.Optional {
+		parts = append(parts, "Enter `skip` to skip this field")
 	}
 	ce.Reply(strings.Join(parts, "\n"))
 	StoreCommandState(ce.User, &CommandState{
@@ -243,8 +255,12 @@ func (uilcs *userInputLoginCommandState) submitNext(ce *Event) {
 	if field.Type == bridgev2.LoginInputFieldTypePassword || field.Type == bridgev2.LoginInputFieldTypeToken {
 		ce.Redact()
 	}
+	val := ce.RawArgs
+	if field.Optional && ce.RawArgs == "skip" {
+		val = ""
+	}
 	var err error
-	uilcs.Data[field.ID], err = field.Validate(ce.RawArgs)
+	uilcs.Data[field.ID], err = field.Validate(val)
 	if err != nil {
 		ce.Reply("Invalid value: %v", err)
 		return
@@ -395,7 +411,11 @@ type cookieLoginCommandState struct {
 }
 
 func (clcs *cookieLoginCommandState) prompt(ce *Event) {
-	ce.Reply("Login URL: <%s>", clcs.Data.URL)
+	var suffix string
+	if clcs.Data.JSRequired {
+		suffix = "\n\nNote: This login step requires executing additional JS manually. Choosing another login method is recommended."
+	}
+	ce.Reply("Login URL: <%s>%s", clcs.Data.URL, suffix)
 	StoreCommandState(ce.User, &CommandState{
 		Next:   MinimalCommandHandlerFunc(clcs.submit),
 		Action: "Login",
@@ -531,7 +551,7 @@ type webauthnLoginCommandState struct {
 const webauthnSnippet = "Run the following JS on <%s>:\n\n```js\nconsole.log((await navigator.credentials.get({\n  publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(%s)\n})).toJSON())\n```\n\nThen paste the resulting JSON object here."
 
 func (wlcs *webauthnLoginCommandState) prompt(ce *Event, params *bridgev2.LoginWebAuthnParams) {
-	marshaledPubKey, _ := json.MarshalIndent(params.PublicKey, "", "    ")
+	marshaledPubKey, _ := json.Marshal(params.PublicKey, jsontext.WithIndent("    "))
 	ce.Reply(webauthnSnippet, params.URL, marshaledPubKey)
 	StoreCommandState(ce.User, &CommandState{
 		Next:   MinimalCommandHandlerFunc(wlcs.submit),
@@ -543,7 +563,7 @@ func (wlcs *webauthnLoginCommandState) prompt(ce *Event, params *bridgev2.LoginW
 
 func (wlcs *webauthnLoginCommandState) submit(ce *Event) {
 	rawArgBytes := []byte(strings.TrimSpace(ce.RawArgs))
-	if !json.Valid(rawArgBytes) {
+	if !jsontext.Value(rawArgBytes).IsValid() {
 		ce.Reply("Input is not valid JSON")
 		return
 	}
@@ -557,9 +577,9 @@ func (wlcs *webauthnLoginCommandState) submit(ce *Event) {
 }
 
 func doLoginStep(ce *Event, login bridgev2.LoginProcess, step *bridgev2.LoginStep, override *bridgev2.UserLogin) {
-	ce.Log.Debug().Any("next_step", step).Msg("Got next login step")
-	if step.Instructions != "" {
-		ce.Reply(step.Instructions)
+	ce.Log.Debug().Object("next_step", step).Msg("Got next login step")
+	if step.Instructions.Text != "" {
+		ce.Reply(step.Instructions.Text)
 	}
 
 	switch step.Type {

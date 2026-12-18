@@ -11,8 +11,6 @@ import (
 	"fmt"
 	"time"
 
-	"go.mau.fi/util/ptr"
-
 	"github.com/iKonoTelecomunicaciones/go/crypto/olm"
 	"github.com/iKonoTelecomunicaciones/go/event"
 	"github.com/iKonoTelecomunicaciones/go/id"
@@ -99,7 +97,6 @@ func (session *OlmSession) Decrypt(ciphertext string, msgType id.OlmMsgType) ([]
 type RatchetSafety struct {
 	NextIndex     uint   `json:"next_index"`
 	MissedIndices []uint `json:"missed_indices,omitempty"`
-	LostIndices   []uint `json:"lost_indices,omitempty"`
 }
 
 type InboundGroupSession struct {
@@ -165,6 +162,17 @@ func (igs *InboundGroupSession) RatchetTo(index uint32) error {
 	}
 	igs.Internal = imported
 	return nil
+}
+
+func (igs *InboundGroupSession) ImportTrust(other *InboundGroupSession) {
+	igs.KeySource = other.KeySource
+	igs.ForwardingChains = other.ForwardingChains
+	igs.SourceUser = other.SourceUser
+	igs.SigningKey = other.SigningKey
+	igs.SenderKey = other.SenderKey
+	if igs.SharedHistory == nil {
+		igs.SharedHistory = other.SharedHistory
+	}
 }
 
 func (igs *InboundGroupSession) export() (*ExportedSession, error) {
@@ -237,7 +245,7 @@ func NewOutboundGroupSession(
 		RoomID:      roomID,
 	}
 	if historyVisibilityContent != nil {
-		ogs.SharedHistory = ptr.Ptr(historyVisibilityContent.SharedHistory())
+		ogs.SharedHistory = new(historyVisibilityContent.SharedHistory())
 	}
 	if encryptionContent != nil {
 		// Clamp rotation period to prevent unreasonable values

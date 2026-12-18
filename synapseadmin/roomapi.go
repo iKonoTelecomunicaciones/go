@@ -8,7 +8,7 @@ package synapseadmin
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"strconv"
 
@@ -115,9 +115,9 @@ func (cli *Client) RoomMessages(ctx context.Context, roomID id.RoomID, from, to 
 }
 
 type ReqDeleteRoom struct {
-	Purge         bool      `json:"purge,omitempty"`
-	ForcePurge    bool      `json:"force_purge,omitempty"`
-	Block         bool      `json:"block,omitempty"`
+	Purge         bool      `json:"purge,omitzero"`
+	ForcePurge    bool      `json:"force_purge,omitzero"`
+	Block         bool      `json:"block,omitzero"`
 	Message       string    `json:"message,omitempty"`
 	RoomName      string    `json:"room_name,omitempty"`
 	NewRoomUserID id.UserID `json:"new_room_user_id,omitempty"`
@@ -137,7 +137,7 @@ type RespDeleteRoomResult struct {
 type RespDeleteRoomStatus struct {
 	Status       string               `json:"status,omitempty"`
 	Error        string               `json:"error,omitempty"`
-	ShutdownRoom RespDeleteRoomResult `json:"shutdown_room,omitempty"`
+	ShutdownRoom RespDeleteRoomResult `json:"shutdown_room"`
 }
 
 // DeleteRoom deletes a room from the server, optionally blocking it and/or purging all data from the database.

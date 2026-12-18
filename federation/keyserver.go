@@ -7,7 +7,7 @@
 package federation
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"strconv"
 	"time"
@@ -17,7 +17,6 @@ import (
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/exhttp"
 	"go.mau.fi/util/jsontime"
-	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/requestlog"
 
 	mautrix "github.com/iKonoTelecomunicaciones/go"
@@ -63,8 +62,8 @@ func (ks *KeyServer) Register(r *http.ServeMux, log zerolog.Logger) {
 	keyRouter.HandleFunc("GET /v2/query/{serverName}", ks.GetQueryKeys)
 	keyRouter.HandleFunc("POST /v2/query", ks.PostQueryKeys)
 	errorBodies := exhttp.ErrorBodies{
-		NotFound:         exerrors.Must(ptr.Ptr(mautrix.MUnrecognized.WithMessage("Unrecognized endpoint")).MarshalJSON()),
-		MethodNotAllowed: exerrors.Must(ptr.Ptr(mautrix.MUnrecognized.WithMessage("Invalid method for endpoint")).MarshalJSON()),
+		NotFound:         exerrors.Must(json.Marshal(new(mautrix.MUnrecognized.WithMessage("Unrecognized endpoint")))),
+		MethodNotAllowed: exerrors.Must(json.Marshal(new(mautrix.MUnrecognized.WithMessage("Invalid method for endpoint")))),
 	}
 	r.Handle("/_matrix/key/", exhttp.ApplyMiddleware(
 		keyRouter,
@@ -135,7 +134,7 @@ type PostQueryKeysResponse struct {
 // https://spec.matrix.org/v1.9/server-server-api/#post_matrixkeyv2query
 func (ks *KeyServer) PostQueryKeys(w http.ResponseWriter, r *http.Request) {
 	var req ReqQueryKeys
-	err := json.NewDecoder(r.Body).Decode(&req)
+	err := json.UnmarshalRead(r.Body, &req)
 	if err != nil {
 		mautrix.MBadJSON.WithMessage("failed to parse request: %v", err).Write(w)
 		return
@@ -186,14 +185,18 @@ func (ks *KeyServer) GetQueryKeys(w http.ResponseWriter, r *http.Request) {
 			resp.ServerKeys = append(resp.ServerKeys, key.GenerateKeyResponse(serverName, nil))
 		}
 	} else if ks.OtherKeys != nil {
-		otherKey, err := ks.OtherKeys.LoadKeys(serverName)
+		otherKey, err := ks.OtherKeys.LoadKeys(r.Context(), serverName, -1)
 		if err != nil {
 			mautrix.MUnknown.WithMessage("Failed to load keys from cache").Write(w)
+			return
+		} else if otherKey == nil {
+			exhttp.WriteJSONResponse(w, http.StatusOK, resp)
 			return
 		}
 		if key != nil && domain != "" {
 			signature, err := key.SignJSON(otherKey)
 			if err == nil {
+				otherKey = otherKey.Clone()
 				otherKey.Signatures[domain] = map[id.KeyID]string{
 					key.ID: signature,
 				}

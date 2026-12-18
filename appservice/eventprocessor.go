@@ -8,11 +8,12 @@ package appservice
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"runtime/debug"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exerrors"
 
 	mautrix "github.com/iKonoTelecomunicaciones/go"
 
@@ -88,12 +89,11 @@ func (ep *EventProcessor) OnDeviceList(handler DeviceListHandler) {
 	ep.deviceListHandlers = append(ep.deviceListHandlers, handler)
 }
 
-func (ep *EventProcessor) recoverFunc(data interface{}) {
+func (ep *EventProcessor) recoverFunc(data any) {
 	if err := recover(); err != nil {
 		d, _ := json.Marshal(data)
-		ep.as.Log.Error().
-			Str(zerolog.ErrorStackFieldName, string(debug.Stack())).
-			Interface(zerolog.ErrorFieldName, err).
+		ep.as.Log.Err(exerrors.RecoverToError(err)).
+			Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
 			Str("event_content", string(d)).
 			Msg("Panic in Matrix event handler")
 	}
