@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"maunium.net/go/mautrix/bridgev2"
+	"github.com/iKonoTelecomunicaciones/go/bridgev2"
 )
 
 func TestClientCapabilities_Has(t *testing.T) {

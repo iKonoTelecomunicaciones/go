@@ -14,9 +14,9 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"maunium.net/go/mautrix/event"
-	"maunium.net/go/mautrix/id"
-	"maunium.net/go/mautrix/oauth"
+	"github.com/iKonoTelecomunicaciones/go/event"
+	"github.com/iKonoTelecomunicaciones/go/id"
+	"github.com/iKonoTelecomunicaciones/go/oauth"
 )
 
 type ClientInternals Client

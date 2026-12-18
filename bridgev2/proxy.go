@@ -15,7 +15,7 @@ import (
 	"net/url"
 	"time"
 
-	"maunium.net/go/mautrix"
+	mautrix "github.com/iKonoTelecomunicaciones/go"
 )
 
 var proxyLookupClient = &http.Client{Timeout: 30 * time.Second}

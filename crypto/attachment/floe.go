@@ -20,7 +20,7 @@ import (
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/random"
 
-	"maunium.net/go/mautrix/crypto/floe"
+	"github.com/iKonoTelecomunicaciones/go/crypto/floe"
 )
 
 type FLOEFile EncryptedFile

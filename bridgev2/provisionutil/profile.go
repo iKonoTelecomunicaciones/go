@@ -3,8 +3,8 @@ package provisionutil
 import (
 	"context"
 
-	"maunium.net/go/mautrix"
-	"maunium.net/go/mautrix/bridgev2"
+	mautrix "github.com/iKonoTelecomunicaciones/go"
+	"github.com/iKonoTelecomunicaciones/go/bridgev2"
 )
 
 func UpdateProfile(ctx context.Context, login *bridgev2.UserLogin, params *bridgev2.ProfileUpdateParams) error {

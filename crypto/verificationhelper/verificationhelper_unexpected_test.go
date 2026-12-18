@@ -9,9 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/util/jsonbytes"
 
-	"maunium.net/go/mautrix"
-	"maunium.net/go/mautrix/event"
-	"maunium.net/go/mautrix/id"
+	mautrix "github.com/iKonoTelecomunicaciones/go"
+	"github.com/iKonoTelecomunicaciones/go/event"
+	"github.com/iKonoTelecomunicaciones/go/id"
 )
 
 func sendRawToDevice(t *testing.T, ctx context.Context, from *mautrix.Client, toUser id.UserID, toDevice id.DeviceID, evtType event.Type, content any) {

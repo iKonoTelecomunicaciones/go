@@ -11,10 +11,10 @@ import (
 
 	"go.mau.fi/util/exslices"
 
-	"maunium.net/go/mautrix"
-	"maunium.net/go/mautrix/bridgev2"
-	"maunium.net/go/mautrix/bridgev2/networkid"
-	"maunium.net/go/mautrix/id"
+	mautrix "github.com/iKonoTelecomunicaciones/go"
+	"github.com/iKonoTelecomunicaciones/go/bridgev2"
+	"github.com/iKonoTelecomunicaciones/go/bridgev2/networkid"
+	"github.com/iKonoTelecomunicaciones/go/id"
 )
 
 func FetchPollResults(ctx context.Context, login *bridgev2.UserLogin, mxid id.EventID) (*bridgev2.PollResults, error) {

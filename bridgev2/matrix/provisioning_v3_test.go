@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/util/l10n"
 
-	"maunium.net/go/mautrix/bridgev2"
+	"github.com/iKonoTelecomunicaciones/go/bridgev2"
 )
 
 var (

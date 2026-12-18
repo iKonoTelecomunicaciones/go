@@ -12,7 +12,7 @@ import (
 
 	"go.mau.fi/util/exhttp"
 
-	"maunium.net/go/mautrix/bridgev2"
+	"github.com/iKonoTelecomunicaciones/go/bridgev2"
 )
 
 // v3 sends localizable fields as plain strings and select options as values.

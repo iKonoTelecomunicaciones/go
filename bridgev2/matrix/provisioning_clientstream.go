@@ -16,9 +16,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	mautrix "github.com/iKonoTelecomunicaciones/go"
 	"github.com/rs/xid"
-
-	"maunium.net/go/mautrix"
 )
 
 type loginClientStream struct {
