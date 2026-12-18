@@ -6,7 +6,9 @@ package mautrix
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -110,8 +112,9 @@ type Client struct {
 
 	RequestRetryTrigger *exsync.Event
 
-	SyncPresence event.Presence
-	SyncTraceLog bool
+	SyncPresence    event.Presence
+	SyncTraceLog    bool
+	RequestTraceLog bool
 
 	StreamSyncMinAge time.Duration
 
@@ -128,7 +131,7 @@ type Client struct {
 
 	ResponseSizeLimit int64
 
-	txnID int32
+	txnID atomic.Int32
 
 	// Should the ?user_id= query parameter be set in requests?
 	// See https://spec.matrix.org/v1.6/application-service-api/#identity-assertion
@@ -137,7 +140,7 @@ type Client struct {
 	// See https://github.com/matrix-org/matrix-spec-proposals/pull/3202
 	SetAppServiceDeviceID bool
 
-	syncingID uint32 // Identifies the current Sync. Only one Sync can be active at any given time.
+	syncingID atomic.Uint32 // Identifies the current Sync. Only one Sync can be active at any given time.
 }
 
 type ClientWellKnown struct {
@@ -342,11 +345,11 @@ func (cli *Client) SyncWithContext(ctx context.Context) error {
 }
 
 func (cli *Client) incrementSyncingID() uint32 {
-	return atomic.AddUint32(&cli.syncingID, 1)
+	return cli.syncingID.Add(1)
 }
 
 func (cli *Client) getSyncingID() uint32 {
-	return atomic.LoadUint32(&cli.syncingID)
+	return cli.syncingID.Load()
 }
 
 // StopSync stops the ongoing sync started by Sync.
@@ -363,6 +366,7 @@ const (
 	MaxAttemptsContextKey
 	SyncTokenContextKey
 	oauthReqContextKey
+	defaultMaxAttemptsContextKey
 )
 
 func (cli *Client) RequestStart(req *http.Request) {
@@ -393,6 +397,8 @@ func (cli *Client) LogRequestDone(req *http.Request, resp *http.Response, err er
 			AnErr("body_parse_err", handlerErr)
 	} else if cli.SyncTraceLog && strings.HasSuffix(req.URL.Path, "/_matrix/client/v3/sync") {
 		evt = zerolog.Ctx(req.Context()).Trace()
+	} else if cli.RequestTraceLog && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		evt = zerolog.Ctx(req.Context()).Trace()
 	} else {
 		evt = zerolog.Ctx(req.Context()).Debug()
 	}
@@ -418,7 +424,7 @@ func (cli *Client) LogRequestDone(req *http.Request, resp *http.Response, err er
 	}
 	if body := req.Context().Value(LogBodyContextKey); body != nil {
 		switch typedLogBody := body.(type) {
-		case json.RawMessage:
+		case jsontext.Value:
 			evt.RawJSON("req_body", typedLogBody)
 		case string:
 			evt.Str("req_body", typedLogBody)
@@ -462,11 +468,11 @@ type FullRequest struct {
 	Client            *http.Client
 }
 
-var requestID int32
+var requestID atomic.Int32
 var logSensitiveContent = os.Getenv("MAUTRIX_LOG_SENSITIVE_CONTENT") == "yes"
 
 func (params *FullRequest) compileRequest(ctx context.Context) (*http.Request, error) {
-	reqID := atomic.AddInt32(&requestID, 1)
+	reqID := requestID.Add(1)
 	logger := zerolog.Ctx(ctx)
 	if logger.GetLevel() == zerolog.Disabled || logger == zerolog.DefaultContextLogger {
 		logger = params.Logger
@@ -491,12 +497,14 @@ func (params *FullRequest) compileRequest(ctx context.Context) (*http.Request, e
 		} else if len(jsonStr) > 32768 {
 			logBody = fmt.Sprintf("<large content omitted (%d bytes)>", len(jsonStr))
 		} else {
-			logBody = json.RawMessage(jsonStr)
+			logBody = jsontext.Value(jsonStr)
 		}
 		reqBody = bytes.NewReader(jsonStr)
 		reqLen = int64(len(jsonStr))
 	} else if params.RequestBytes != nil {
-		if params.Headers.Get("Content-Type") == "application/x-www-form-urlencoded" && len(params.RequestBytes) < 4196 {
+		if params.SensitiveContent && !logSensitiveContent {
+			logBody = "<sensitive content omitted>"
+		} else if params.Headers.Get("Content-Type") == "application/x-www-form-urlencoded" && len(params.RequestBytes) < 4196 {
 			logBody = string(params.RequestBytes)
 		} else {
 			logBody = fmt.Sprintf("<%d bytes>", len(params.RequestBytes))
@@ -520,7 +528,7 @@ func (params *FullRequest) compileRequest(ctx context.Context) (*http.Request, e
 		}
 	} else if params.Method != http.MethodGet && params.Method != http.MethodHead {
 		params.RequestJSON = struct{}{}
-		logBody = json.RawMessage("{}")
+		logBody = jsontext.Value("{}")
 		reqBody = bytes.NewReader([]byte("{}"))
 		reqLen = 2
 	}
@@ -561,6 +569,7 @@ func (cli *Client) MakeFullRequestWithResp(ctx context.Context, params FullReque
 			params.MaxAttempts = maxAttempts
 		} else {
 			params.MaxAttempts = 1 + cli.DefaultHTTPRetries
+			ctx = context.WithValue(ctx, defaultMaxAttemptsContextKey, true)
 		}
 	}
 	if params.BackoffDuration == 0 {
@@ -660,14 +669,15 @@ func (cli *Client) doRetry(
 		Int("retry_in_seconds", int(backoff.Seconds())).
 		Msg("Request failed, retrying")
 
-	// if this was due to our RequestRetryTrigger then just retry immediately
+	// if this was due to our RequestRetryTrigger then just retry immediately without using up a retry,
 	// the req.Context() will still be live, otherwise do a normal backoff
-	if !errors.Is(cause, ErrContextCancelRetry) {
-		select {
-		case <-time.After(backoff):
-		case <-req.Context().Done():
-			return nil, nil, req.Context().Err()
-		}
+	if errors.Is(cause, ErrContextCancelRetry) {
+		return cli.executeCompiledRequest(origCtx, req, retries, backoff, responseJSON, handler, dontReadResponse, sizeLimit, client)
+	}
+	select {
+	case <-time.After(backoff):
+	case <-req.Context().Done():
+		return nil, nil, req.Context().Err()
 	}
 	return cli.executeCompiledRequest(origCtx, req, retries-1, backoff*2, responseJSON, handler, dontReadResponse, sizeLimit, client)
 }
@@ -722,7 +732,7 @@ func streamResponse(req *http.Request, res *http.Response, responseJSON any, lim
 		return nil, ErrBodyReadReachedLimit
 	} else if _, err = file.Seek(0, 0); err != nil {
 		return nil, fmt.Errorf("failed to seek to beginning of response file: %w", err)
-	} else if err = json.NewDecoder(file).Decode(responseJSON); err != nil {
+	} else if err = json.UnmarshalRead(file, responseJSON); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response body to file: %w", err)
 	} else {
 		return nil, nil
@@ -796,7 +806,7 @@ func (cli *Client) prepareRequestAttempt(origCtx context.Context, req *http.Requ
 
 	// if there's no retry trigger, nothing to do
 	if cli.RequestRetryTrigger == nil {
-		return req, nil, "", nil
+		return req, nil, token, nil
 	}
 
 	attemptCtx, cancel := context.WithCancelCause(req.Context())
@@ -902,9 +912,10 @@ func (cli *Client) executeCompiledRequest(
 		if errors.Is(attemptCause, ErrContextCancelRetry) {
 			retryCause = attemptCause
 		}
-		canRetry := !errors.Is(err, context.Canceled) ||
-			errors.Is(attemptCause, ErrContextCancelRetry)
-		if retries > 0 && canRetry {
+		// Requests that explicitly asked for a single attempt aren't replayed on a retry trigger either.
+		retryTriggered := errors.Is(attemptCause, ErrContextCancelRetry) &&
+			(retries > 0 || origCtx.Value(defaultMaxAttemptsContextKey) != nil)
+		if retryTriggered || (retries > 0 && !errors.Is(err, context.Canceled)) {
 			return cli.doRetry(
 				origCtx, req, retryCause, retries, backoff, responseJSON, handler, dontReadResponse, sizeLimit, client,
 			)
@@ -976,6 +987,7 @@ type ReqSync struct {
 	UseStateAfter   bool
 	BeeperStreaming bool
 	Client          *http.Client
+	ResponseHandler ClientResponseHandler
 }
 
 func (req *ReqSync) BuildQuery() map[string]string {
@@ -1014,7 +1026,9 @@ func (cli *Client) FullSyncRequest(ctx context.Context, req ReqSync) (resp *Resp
 		// We don't want automatic retries for SyncRequest, the Sync() wrapper handles those.
 		MaxAttempts: 1,
 	}
-	if req.StreamResponse {
+	if req.ResponseHandler != nil {
+		fullReq.Handler = req.ResponseHandler
+	} else if req.StreamResponse {
 		fullReq.Handler = streamResponse
 	}
 	start := time.Now()
@@ -1228,6 +1242,9 @@ func (cli *Client) Versions(ctx context.Context) (resp *RespVersions, err error)
 func (cli *Client) Capabilities(ctx context.Context) (resp *RespCapabilities, err error) {
 	urlPath := cli.BuildClientURL("v3", "capabilities")
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	if err == nil && resp != nil && resp.Capabilities == nil {
+		resp.Capabilities = &Capabilities{}
+	}
 	return
 }
 
@@ -1343,7 +1360,11 @@ func (cli *Client) GetRoomSummary(ctx context.Context, roomIDOrAlias string, via
 
 // GetDisplayName returns the display name of the user with the specified MXID. See https://spec.matrix.org/v1.2/client-server-api/#get_matrixclientv3profileuseriddisplayname
 func (cli *Client) GetDisplayName(ctx context.Context, mxid id.UserID) (resp *RespUserDisplayName, err error) {
+	resp = &RespUserDisplayName{}
 	err = cli.GetProfileField(ctx, mxid, "displayname", &resp)
+	if errors.Is(err, MNotFound) {
+		err = nil
+	}
 	return
 }
 
@@ -1395,6 +1416,9 @@ func (cli *Client) GetAvatarURL(ctx context.Context, mxid id.UserID) (url id.Con
 		AvatarURL id.ContentURI `json:"avatar_url"`
 	}{}
 	err = cli.GetProfileField(ctx, mxid, "avatar_url", &s)
+	if errors.Is(err, MNotFound) {
+		err = nil
+	}
 	url = s.AvatarURL
 	return
 }
@@ -1436,14 +1460,14 @@ func (cli *Client) UnstableOverwriteProfile(ctx context.Context, data any) (err 
 }
 
 // GetAccountData gets the user's account data of this type. See https://spec.matrix.org/v1.2/client-server-api/#get_matrixclientv3useruseridaccount_datatype
-func (cli *Client) GetAccountData(ctx context.Context, name string, output interface{}) (err error) {
+func (cli *Client) GetAccountData(ctx context.Context, name string, output any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "user", cli.UserID, "account_data", name)
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, output)
 	return
 }
 
 // SetAccountData sets the user's account data of this type. See https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3useruseridaccount_datatype
-func (cli *Client) SetAccountData(ctx context.Context, name string, data interface{}) (err error) {
+func (cli *Client) SetAccountData(ctx context.Context, name string, data any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "user", cli.UserID, "account_data", name)
 	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, data, nil)
 	if err != nil {
@@ -1454,14 +1478,14 @@ func (cli *Client) SetAccountData(ctx context.Context, name string, data interfa
 }
 
 // GetRoomAccountData gets the user's account data of this type in a specific room. See https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3useruseridaccount_datatype
-func (cli *Client) GetRoomAccountData(ctx context.Context, roomID id.RoomID, name string, output interface{}) (err error) {
+func (cli *Client) GetRoomAccountData(ctx context.Context, roomID id.RoomID, name string, output any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "user", cli.UserID, "rooms", roomID, "account_data", name)
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, output)
 	return
 }
 
 // SetRoomAccountData sets the user's account data of this type in a specific room. See https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3useruseridroomsroomidaccount_datatype
-func (cli *Client) SetRoomAccountData(ctx context.Context, roomID id.RoomID, name string, data interface{}) (err error) {
+func (cli *Client) SetRoomAccountData(ctx context.Context, roomID id.RoomID, name string, data any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "user", cli.UserID, "rooms", roomID, "account_data", name)
 	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, data, nil)
 	if err != nil {
@@ -1473,7 +1497,7 @@ func (cli *Client) SetRoomAccountData(ctx context.Context, roomID id.RoomID, nam
 
 // SendMessageEvent sends a message event into a room. See https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3roomsroomidsendeventtypetxnid
 // contentJSON should be a pointer to something that can be encoded as JSON using json.Marshal.
-func (cli *Client) SendMessageEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, contentJSON interface{}, extra ...ReqSendEvent) (resp *RespSendEvent, err error) {
+func (cli *Client) SendMessageEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, contentJSON any, extra ...ReqSendEvent) (resp *RespSendEvent, err error) {
 	var req ReqSendEvent
 	if len(extra) > 0 {
 		req = extra[0]
@@ -1560,7 +1584,7 @@ func (cli *Client) SendStateEvent(ctx context.Context, roomID id.RoomID, eventTy
 // contentJSON should be a pointer to something that can be encoded as JSON using json.Marshal.
 //
 // Deprecated: SendStateEvent accepts a timestamp via ReqSendEvent and should be used instead.
-func (cli *Client) SendMassagedStateEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, contentJSON interface{}, ts int64) (resp *RespSendEvent, err error) {
+func (cli *Client) SendMassagedStateEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, contentJSON any, ts int64) (resp *RespSendEvent, err error) {
 	resp, err = cli.SendStateEvent(ctx, roomID, eventType, stateKey, contentJSON, ReqSendEvent{
 		Timestamp: ts,
 	})
@@ -1634,7 +1658,7 @@ func (cli *Client) RedactEvent(ctx context.Context, roomID id.RoomID, eventID id
 		req = extra[0]
 	}
 	if req.Extra == nil {
-		req.Extra = make(map[string]interface{})
+		req.Extra = make(map[string]any)
 	}
 	if len(req.Reason) > 0 {
 		req.Extra["reason"] = req.Reason
@@ -1682,7 +1706,7 @@ func (cli *Client) CreateRoom(ctx context.Context, req *ReqCreateRoom) (resp *Re
 		for _, evt := range req.InitialState {
 			evt.RoomID = resp.RoomID
 			if evt.StateKey == nil {
-				evt.StateKey = ptr.Ptr("")
+				evt.StateKey = new("")
 			}
 			UpdateStateStore(ctx, cli.StateStore, evt)
 		}
@@ -1699,6 +1723,13 @@ func (cli *Client) CreateRoom(ctx context.Context, req *ReqCreateRoom) (resp *Re
 			}
 		}
 	}
+	return
+}
+
+// UpgradeRoom upgrades the given room to a new room version. See https://spec.matrix.org/v1.16/client-server-api/#post_matrixclientv3roomsroomidupgrade
+func (cli *Client) UpgradeRoom(ctx context.Context, roomID id.RoomID, req *ReqUpgradeRoom) (resp *RespUpgradeRoom, err error) {
+	urlPath := cli.BuildClientURL("v3", "rooms", roomID, "upgrade")
+	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
 }
 
@@ -1814,7 +1845,7 @@ func (cli *Client) SetPresence(ctx context.Context, presence ReqPresence) (err e
 	return
 }
 
-func (cli *Client) updateStoreWithOutgoingEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, contentJSON interface{}) {
+func (cli *Client) updateStoreWithOutgoingEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, contentJSON any) {
 	if cli == nil || cli.StateStore == nil {
 		return
 	}
@@ -1850,7 +1881,7 @@ func (cli *Client) updateStoreWithOutgoingEvent(ctx context.Context, roomID id.R
 // StateEvent gets the content of a single state event in a room.
 // It will attempt to JSON unmarshal into the given "outContent" struct with the HTTP response body, or return an error.
 // See https://spec.matrix.org/v1.2/client-server-api/#get_matrixclientv3roomsroomidstateeventtypestatekey
-func (cli *Client) StateEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, outContent interface{}) (err error) {
+func (cli *Client) StateEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, outContent any) (err error) {
 	u := cli.BuildClientURL("v3", "rooms", roomID, "state", eventType.String(), stateKey)
 	_, err = cli.MakeRequest(ctx, http.MethodGet, u, nil, outContent)
 	if err == nil && cli.StateStore != nil {
@@ -1895,18 +1926,18 @@ func parseRoomStateArray(req *http.Request, res *http.Response, responseJSON any
 	response := make(RoomStateMap)
 	responsePtr := responseJSON.(*map[event.Type]map[string]*event.Event)
 	*responsePtr = response
-	dec := json.NewDecoder(io.LimitReader(res.Body, limit))
+	dec := jsontext.NewDecoder(io.LimitReader(res.Body, limit))
 
-	arrayStart, err := dec.Token()
+	arrayStart, err := dec.ReadToken()
 	if err != nil {
 		return nil, err
-	} else if arrayStart != json.Delim('[') {
-		return nil, fmt.Errorf("expected array start, got %+v", arrayStart)
+	} else if arrayStart.Kind() != jsontext.KindBeginArray {
+		return nil, fmt.Errorf("expected array start, got %s", arrayStart.Kind())
 	}
 
-	for i := 1; dec.More(); i++ {
+	for i := 1; dec.PeekKind() != jsontext.KindEndArray; i++ {
 		var evt *event.Event
-		err = dec.Decode(&evt)
+		err = json.UnmarshalDecode(dec, &evt)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse state array item #%d: %v", i, err)
 		}
@@ -1920,11 +1951,11 @@ func parseRoomStateArray(req *http.Request, res *http.Response, responseJSON any
 		subMap[*evt.StateKey] = evt
 	}
 
-	arrayEnd, err := dec.Token()
+	arrayEnd, err := dec.ReadToken()
 	if err != nil {
 		return nil, err
-	} else if arrayEnd != json.Delim(']') {
-		return nil, fmt.Errorf("expected array end, got %+v", arrayStart)
+	} else if arrayEnd.Kind() != jsontext.KindEndArray {
+		return nil, fmt.Errorf("expected array end, got %s", arrayEnd.Kind())
 	}
 	return nil, nil
 }
@@ -2167,9 +2198,11 @@ type ReqUploadMedia struct {
 	// UnstableUploadURL specifies the URL to upload the content to. MXC must also be set.
 	// see https://github.com/matrix-org/matrix-spec-proposals/pull/3870 for more info
 	UnstableUploadURL string
+
+	Client *http.Client
 }
 
-func (cli *Client) tryUploadMediaToURL(ctx context.Context, url, contentType string, content io.Reader, contentLength int64) (*http.Response, error) {
+func (cli *Client) tryUploadMediaToURL(ctx context.Context, client *http.Client, url, contentType string, content io.Reader, contentLength int64) (*http.Response, error) {
 	cli.Log.Debug().
 		Str("url", url).
 		Int64("content_length", contentLength).
@@ -2184,11 +2217,13 @@ func (cli *Client) tryUploadMediaToURL(ctx context.Context, url, contentType str
 		req.Header.Set("User-Agent", cli.UserAgent+" (external media uploader)")
 	}
 
-	if cli.ExternalClient != nil {
-		return cli.ExternalClient.Do(req)
-	} else {
-		return http.DefaultClient.Do(req)
+	if client == nil {
+		client = cli.ExternalClient
 	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return client.Do(req)
 }
 
 func (cli *Client) uploadMediaToURL(ctx context.Context, data ReqUploadMedia) (*RespMediaUpload, error) {
@@ -2206,7 +2241,7 @@ func (cli *Client) uploadMediaToURL(ctx context.Context, data ReqUploadMedia) (*
 		retries = 0
 	}
 	for {
-		resp, err := cli.tryUploadMediaToURL(ctx, data.UnstableUploadURL, data.ContentType, reader, data.ContentLength)
+		resp, err := cli.tryUploadMediaToURL(ctx, data.Client, data.UnstableUploadURL, data.ContentType, reader, data.ContentLength)
 		if err == nil {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				// Everything is fine
@@ -2305,6 +2340,7 @@ func (cli *Client) UploadMedia(ctx context.Context, data ReqUploadMedia) (*RespM
 		RequestBody:   data.Content,
 		RequestLength: data.ContentLength,
 		ResponseJSON:  &m,
+		Client:        data.Client,
 	})
 	return &m, err
 }
@@ -2312,10 +2348,12 @@ func (cli *Client) UploadMedia(ctx context.Context, data ReqUploadMedia) (*RespM
 // GetURLPreview asks the homeserver to fetch a preview for a given URL.
 //
 // See https://spec.matrix.org/v1.2/client-server-api/#get_matrixmediav3preview_url
-func (cli *Client) GetURLPreview(ctx context.Context, url string) (*RespPreviewURL, error) {
-	reqURL := cli.BuildURLWithQuery(ClientURLPath{"v1", "media", "preview_url"}, map[string]string{
-		"url": url,
-	})
+func (cli *Client) GetURLPreview(ctx context.Context, url string, persistAssets bool) (*RespPreviewURL, error) {
+	query := map[string]string{"url": url}
+	if persistAssets {
+		query["uk.timedout.msc4586.persist_assets"] = "true"
+	}
+	reqURL := cli.BuildURLWithQuery(ClientURLPath{"v1", "media", "preview_url"}, query)
 	var output RespPreviewURL
 	_, err := cli.MakeRequest(ctx, http.MethodGet, reqURL, nil, &output)
 	return &output, err
@@ -2333,7 +2371,7 @@ func (cli *Client) JoinedMembers(ctx context.Context, roomID id.RoomID) (resp *R
 		i := 0
 		for userID, member := range resp.Joined {
 			fakeEvents[i] = &event.Event{
-				StateKey: ptr.Ptr(userID.String()),
+				StateKey: new(userID.String()),
 				Type:     event.StateMember,
 				RoomID:   roomID,
 				Content: event.Content{Parsed: &event.MemberEventContent{
@@ -2407,9 +2445,37 @@ func (cli *Client) JoinedRooms(ctx context.Context) (resp *RespJoinedRooms, err 
 }
 
 func (cli *Client) PublicRooms(ctx context.Context, req *ReqPublicRooms) (resp *RespPublicRooms, err error) {
-	urlPath := cli.BuildURLWithQuery(ClientURLPath{"v3", "publicRooms"}, req.Query())
-	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	if req.Filter != nil {
+		query := map[string]string{}
+		if req.Server != "" {
+			req = ptr.Clone(req)
+			query["server"] = req.Server
+			req.Server = ""
+		}
+		urlPath := cli.BuildURLWithQuery(ClientURLPath{"v3", "publicRooms"}, query)
+		_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
+	} else {
+		urlPath := cli.BuildURLWithQuery(ClientURLPath{"v3", "publicRooms"}, req.Query())
+		_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	}
 	return
+}
+
+type roomVisibilityPayload struct {
+	Visibility RoomDirectoryVisibility `json:"visibility"`
+}
+
+func (cli *Client) PublishRoomToDirectory(ctx context.Context, roomID id.RoomID, visibility RoomDirectoryVisibility) error {
+	urlPath := cli.BuildClientURL("v3", "directory", "list", "room", roomID)
+	_, err := cli.MakeRequest(ctx, http.MethodPut, urlPath, roomVisibilityPayload{visibility}, nil)
+	return err
+}
+
+func (cli *Client) GetRoomDirectoryVisibility(ctx context.Context, roomID id.RoomID) (RoomDirectoryVisibility, error) {
+	urlPath := cli.BuildClientURL("v3", "directory", "list", "room", roomID)
+	var resp roomVisibilityPayload
+	_, err := cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	return resp.Visibility, err
 }
 
 // Hierarchy returns a list of rooms that are in the room's hierarchy. See https://spec.matrix.org/v1.4/client-server-api/#get_matrixclientv1roomsroomidhierarchy
@@ -2516,6 +2582,13 @@ func (cli *Client) GetRelations(ctx context.Context, roomID id.RoomID, eventID i
 	return
 }
 
+// GetThreads gets the thread roots in a room. See https://spec.matrix.org/v1.16/client-server-api/#get_matrixclientv1roomsroomidthreads
+func (cli *Client) GetThreads(ctx context.Context, roomID id.RoomID, req *ReqGetThreads) (resp *RespGetThreads, err error) {
+	urlPath := cli.BuildURLWithQuery(ClientURLPath{"v1", "rooms", roomID, "threads"}, req.Query())
+	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	return
+}
+
 func (cli *Client) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.EventID) (err error) {
 	return cli.SendReceipt(ctx, roomID, eventID, event.ReceiptTypeRead, nil)
 }
@@ -2523,7 +2596,7 @@ func (cli *Client) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.Ev
 // MarkReadWithContent sends a read receipt including custom data.
 //
 // Deprecated: Use SendReceipt instead.
-func (cli *Client) MarkReadWithContent(ctx context.Context, roomID id.RoomID, eventID id.EventID, content interface{}) (err error) {
+func (cli *Client) MarkReadWithContent(ctx context.Context, roomID id.RoomID, eventID id.EventID, content any) (err error) {
 	return cli.SendReceipt(ctx, roomID, eventID, event.ReceiptTypeRead, content)
 }
 
@@ -2531,15 +2604,21 @@ func (cli *Client) MarkReadWithContent(ctx context.Context, roomID id.RoomID, ev
 //
 // Passing nil as the content is safe, the library will automatically replace it with an empty JSON object.
 // To mark a message in a specific thread as read, use pass a ReqSendReceipt as the content.
-func (cli *Client) SendReceipt(ctx context.Context, roomID id.RoomID, eventID id.EventID, receiptType event.ReceiptType, content interface{}) (err error) {
+func (cli *Client) SendReceipt(ctx context.Context, roomID id.RoomID, eventID id.EventID, receiptType event.ReceiptType, content any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "rooms", roomID, "receipt", receiptType, eventID)
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, content, nil)
 	return
 }
 
-func (cli *Client) SetReadMarkers(ctx context.Context, roomID id.RoomID, content interface{}) (err error) {
+func (cli *Client) SetReadMarkers(ctx context.Context, roomID id.RoomID, content any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "rooms", roomID, "read_markers")
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, content, nil)
+	return
+}
+
+func (cli *Client) BeeperBatchArchive(ctx context.Context, roomIDs ...id.RoomID) (err error) {
+	urlPath := cli.BuildClientURL("unstable", "com.beeper.inbox", "batch_archive")
+	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, &ReqBeeperBatchArchive{RoomIDs: roomIDs}, nil)
 	return
 }
 
@@ -2551,7 +2630,7 @@ func (cli *Client) SetBeeperInboxState(ctx context.Context, roomID id.RoomID, co
 
 func (cli *Client) AddTag(ctx context.Context, roomID id.RoomID, tag event.RoomTag, order float64) error {
 	return cli.AddTagWithCustomData(ctx, roomID, tag, &event.TagMetadata{
-		Order: json.Number(strconv.FormatFloat(order, 'e', -1, 64)),
+		Order: jsonv1.Number(strconv.FormatFloat(order, 'e', -1, 64)),
 	})
 }
 
@@ -2603,6 +2682,32 @@ func (cli *Client) RTCTransports(ctx context.Context) (resp *RespRTCTransports, 
 		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
 	}
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	return
+}
+
+func (cli *Client) RTCLivekitGetToken(ctx context.Context, req *ReqRTCLivekitGetToken) (resp *RespRTCLivekitGetToken, err error) {
+	var urlPath string
+	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
+		urlPath = cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", "get_token")
+	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
+		urlPath = cli.BuildClientURL("v1", "rtc", "livekit", "get_token")
+	} else {
+		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
+	}
+	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
+	return
+}
+
+func (cli *Client) RTCLivekitDelegateDelayedLeave(ctx context.Context, req *ReqRTCLivekitDelegateDelayedLeave) (resp *RespRTCLivekitDelegateDelayedLeave, err error) {
+	var urlPath string
+	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
+		urlPath = cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", "delegate_delayed_leave")
+	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
+		urlPath = cli.BuildClientURL("v1", "rtc", "livekit", "delegate_delayed_leave")
+	} else {
+		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
+	}
+	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
 }
 
@@ -2834,18 +2939,26 @@ func (cli *Client) SetDeviceInfo(ctx context.Context, deviceID id.DeviceID, req 
 }
 
 func (cli *Client) DeleteDevice(ctx context.Context, deviceID id.DeviceID, req *ReqDeleteDevice[any]) error {
-	urlPath := cli.BuildClientURL("v3", "devices", deviceID)
-	_, err := cli.MakeRequest(ctx, http.MethodDelete, urlPath, req, nil)
+	_, err := cli.MakeFullRequest(ctx, FullRequest{
+		Method:           http.MethodDelete,
+		URL:              cli.BuildClientURL("v3", "devices", deviceID),
+		RequestJSON:      req,
+		SensitiveContent: req.Auth != nil,
+	})
 	return err
 }
 
 func (cli *Client) DeleteDevices(ctx context.Context, req *ReqDeleteDevices[any]) error {
-	urlPath := cli.BuildClientURL("v3", "delete_devices")
-	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, req, nil)
+	_, err := cli.MakeFullRequest(ctx, FullRequest{
+		Method:           http.MethodPost,
+		URL:              cli.BuildClientURL("v3", "delete_devices"),
+		RequestJSON:      req,
+		SensitiveContent: req.Auth != nil,
+	})
 	return err
 }
 
-type UIACallback = func(*RespUserInteractive) interface{}
+type UIACallback = func(*RespUserInteractive) any
 
 // UploadCrossSigningKeys uploads the given cross-signing keys to the server.
 // Because the endpoint requires user-interactive authentication a callback must be provided that,
@@ -2938,13 +3051,37 @@ func (cli *Client) PutPushRuleActions(ctx context.Context, scope string, kind pu
 
 func (cli *Client) ReportEvent(ctx context.Context, roomID id.RoomID, eventID id.EventID, reason string) error {
 	urlPath := cli.BuildClientURL("v3", "rooms", roomID, "report", eventID)
-	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, &ReqReport{Reason: reason, Score: -100}, nil)
+	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, &ReqReport{Reason: reason}, nil)
 	return err
 }
 
 func (cli *Client) ReportRoom(ctx context.Context, roomID id.RoomID, reason string) error {
 	urlPath := cli.BuildClientURL("v3", "rooms", roomID, "report")
-	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, &ReqReport{Reason: reason, Score: -100}, nil)
+	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, &ReqReport{Reason: reason}, nil)
+	return err
+}
+
+func (cli *Client) ReportUser(ctx context.Context, userID id.UserID, reason string) error {
+	urlPath := cli.BuildClientURL("v3", "users", userID, "report")
+	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, &ReqReport{Reason: reason}, nil)
+	return err
+}
+
+func (cli *Client) SetPusher(ctx context.Context, req *Pusher) error {
+	urlPath := cli.BuildClientURL("v3", "pushers", "set")
+	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, req, nil)
+	return err
+}
+
+func (cli *Client) GetPushers(ctx context.Context) (resp *RespPushers, err error) {
+	urlPath := cli.BuildClientURL("v3", "pushers")
+	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	return
+}
+
+func (cli *Client) AckWebPusher(ctx context.Context, req *ReqAckWebPusher) error {
+	urlPath := cli.BuildClientURL("unstable", "org.matrix.msc4174", "pushers", "ack")
+	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, req, nil)
 	return err
 }
 
@@ -3046,7 +3183,7 @@ func (cli *Client) TxnID() string {
 	if cli == nil {
 		return "client is nil"
 	}
-	txnID := atomic.AddInt32(&cli.txnID, 1)
+	txnID := cli.txnID.Add(1)
 	return fmt.Sprintf("mautrix-go_%d_%d", time.Now().UnixNano(), txnID)
 }
 

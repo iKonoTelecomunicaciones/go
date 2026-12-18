@@ -33,13 +33,14 @@ const (
 	oauthRequestTypeRevoke         = "revoke"
 )
 
-func (cli *Client) makeOAuthRequest(ctx context.Context, reqType, url string, payload url.Values, resp any) (err error) {
+func (cli *Client) makeOAuthRequest(ctx context.Context, reqType, url string, payload url.Values, resp any, sensitive bool) (err error) {
 	reqParams := FullRequest{
-		Method:       http.MethodPost,
-		URL:          url,
-		RequestBytes: []byte(payload.Encode()),
-		Headers:      http.Header{},
-		ResponseJSON: resp,
+		Method:           http.MethodPost,
+		URL:              url,
+		RequestBytes:     []byte(payload.Encode()),
+		Headers:          http.Header{},
+		ResponseJSON:     resp,
+		SensitiveContent: sensitive,
 	}
 	if payload != nil {
 		reqParams.RequestBytes = []byte(payload.Encode())
@@ -141,7 +142,7 @@ func (cli *Client) OAuthGenerateDeviceCode(ctx context.Context, params oauth.Gen
 	if params.UserIDHint != "" {
 		q.Set("login_hint", fmt.Sprintf("mxid:%s", params.UserIDHint))
 	}
-	err = cli.makeOAuthRequest(ctx, oauthRequestTypeGetDeviceCode, authMeta.DeviceAuthorizationEndpoint, q, &resp)
+	err = cli.makeOAuthRequest(ctx, oauthRequestTypeGetDeviceCode, authMeta.DeviceAuthorizationEndpoint, q, &resp, false)
 	return
 }
 
@@ -166,11 +167,9 @@ func (cli *Client) OAuthExchangeToken(ctx context.Context, params oauth.Exchange
 		"redirect_uri":  []string{params.RedirectURI},
 		"client_id":     []string{clientID},
 		"code_verifier": []string{params.CodeVerifier},
-	}, &resp)
+	}, &resp, true)
 	if err == nil && params.StoreCredentials {
-		cli.refreshToken = resp.RefreshToken
-		cli.AccessToken = resp.AccessToken
-		cli.accessTokenExpiry = start.Add(resp.ExpiresIn.Duration)
+		err = cli.saveAndSetTokens(ctx, start, resp, false)
 	}
 	return
 }
@@ -194,12 +193,9 @@ func (cli *Client) OAuthPollDeviceCode(ctx context.Context, params oauth.PollDev
 		"grant_type":  []string{string(oauth.GrantTypeDeviceCode)},
 		"device_code": []string{params.DeviceCode},
 		"client_id":   []string{clientID},
-	}, &resp)
+	}, &resp, true)
 	if err == nil && params.StoreCredentials {
-		cli.refreshToken = resp.RefreshToken
-		cli.AccessToken = resp.AccessToken
-		cli.accessTokenExpiry = start.Add(resp.ExpiresIn.Duration)
-		cli.longTokenLifetime = resp.ExpiresIn.Duration > 1*time.Hour
+		err = cli.saveAndSetTokens(ctx, start, resp, false)
 	}
 	return
 }
@@ -212,11 +208,37 @@ const (
 func (cli *Client) OAuthSetTokens(clientID, refreshToken, accessToken string, expiry time.Time) {
 	cli.refreshLock.Lock()
 	cli.oauthClientID = clientID
+	cli.oauthSetTokens(refreshToken, accessToken, expiry)
+	cli.refreshLock.Unlock()
+}
+
+func (cli *Client) saveAndSetTokens(ctx context.Context, start time.Time, resp *oauth.TokenResponse, alwaysCallSave bool) (err error) {
+	if resp.RefreshToken == "" {
+		resp.RefreshToken = cli.refreshToken
+	}
+	expiry := start.Add(resp.ExpiresIn.Duration)
+	if alwaysCallSave || cli.refreshToken != "" {
+		err = cli.SaveNewToken(ctx, resp.RefreshToken, resp.AccessToken, expiry)
+	}
+	if err == nil {
+		cli.oauthSetTokens(resp.RefreshToken, resp.AccessToken, expiry)
+	}
+	return
+}
+
+func (cli *Client) oauthSetTokens(refreshToken, accessToken string, expiry time.Time) {
 	cli.refreshToken = refreshToken
 	cli.AccessToken = accessToken
 	cli.accessTokenExpiry = expiry
 	cli.longTokenLifetime = time.Until(expiry) > 1*time.Hour
-	cli.refreshLock.Unlock()
+}
+
+func (cli *Client) oauthTimeUntilExpiry() time.Duration {
+	now := time.Now()
+	// Check both monotonic and wall clock time to avoid issues with both suspending and wall clock changes.
+	// If a silly user changes their wall clock after resuming from suspend, they may still explode.
+	// TODO ExternalTime might be a better solution once it's released https://github.com/golang/go/issues/36141
+	return min(cli.accessTokenExpiry.Sub(now), cli.accessTokenExpiry.Round(0).Sub(now))
 }
 
 func (cli *Client) shouldRetryWithRefreshedToken(ctx context.Context, prevToken string) bool {
@@ -225,7 +247,7 @@ func (cli *Client) shouldRetryWithRefreshedToken(ctx context.Context, prevToken 
 	}
 	cli.refreshLock.RLock()
 	defer cli.refreshLock.RUnlock()
-	return cli.refreshToken != "" && (prevToken != cli.AccessToken || time.Until(cli.accessTokenExpiry) < 0)
+	return cli.refreshToken != "" && (prevToken != cli.AccessToken || cli.oauthTimeUntilExpiry() < 0)
 }
 
 func (cli *Client) refreshTokenIfNeeded(ctx context.Context, isSync bool) (string, error) {
@@ -233,11 +255,11 @@ func (cli *Client) refreshTokenIfNeeded(ctx context.Context, isSync bool) (strin
 	if isSync {
 		buffer = syncTokenRefreshBuffer
 	}
+	cli.refreshLock.RLock()
 	if cli.longTokenLifetime {
 		buffer *= 5
 	}
-	cli.refreshLock.RLock()
-	needed := cli.refreshToken != "" && time.Until(cli.accessTokenExpiry) < buffer
+	needed := cli.refreshToken != "" && cli.oauthTimeUntilExpiry() < buffer
 	token := cli.AccessToken
 	cli.refreshLock.RUnlock()
 	if needed {
@@ -260,11 +282,11 @@ func (cli *Client) OAuthRefreshToken(ctx context.Context, buffer time.Duration) 
 	cli.refreshLock.Lock()
 	defer cli.refreshLock.Unlock()
 	if cli.refreshToken == "" {
-		return nil
+		return ErrNoRefreshToken
 	} else if cli.oauthClientID == "" {
 		return ErrClientIDNotSet
 	}
-	if time.Until(cli.accessTokenExpiry) > buffer {
+	if cli.oauthTimeUntilExpiry() > buffer {
 		zerolog.Ctx(ctx).Debug().
 			Time("expires_at", cli.accessTokenExpiry).
 			Msg("Not refreshing OAuth token because it is still valid")
@@ -273,25 +295,15 @@ func (cli *Client) OAuthRefreshToken(ctx context.Context, buffer time.Duration) 
 	zerolog.Ctx(ctx).Debug().
 		Time("expires_at", cli.accessTokenExpiry).
 		Msg("Refreshing OAuth token")
-	var resp oauth.TokenResponse
+	var resp *oauth.TokenResponse
 	start := time.Now()
 	err = cli.makeOAuthRequest(ctx, oauthRequestTypeRefresh, authMeta.TokenEndpoint, url.Values{
 		"grant_type":    []string{string(oauth.GrantTypeRefreshToken)},
 		"refresh_token": []string{cli.refreshToken},
 		"client_id":     []string{cli.oauthClientID},
-	}, &resp)
+	}, &resp, true)
 	if err == nil {
-		if resp.RefreshToken == "" {
-			resp.RefreshToken = cli.refreshToken
-		}
-		expiry := start.Add(resp.ExpiresIn.Duration)
-		err = cli.SaveNewToken(ctx, resp.RefreshToken, resp.AccessToken, expiry)
-		if err == nil {
-			cli.refreshToken = resp.RefreshToken
-			cli.AccessToken = resp.AccessToken
-			cli.accessTokenExpiry = expiry
-			cli.longTokenLifetime = resp.ExpiresIn.Duration > 1*time.Hour
-		}
+		err = cli.saveAndSetTokens(ctx, start, resp, true)
 	}
 	return
 }
@@ -316,7 +328,7 @@ func (cli *Client) OAuthRevokeToken(ctx context.Context) (err error) {
 	if clientID := cli.oauthClientID; clientID != "" {
 		values.Set("client_id", clientID)
 	}
-	err = cli.makeOAuthRequest(ctx, oauthRequestTypeRevoke, authMeta.RevocationEndpoint, values, nil)
+	err = cli.makeOAuthRequest(ctx, oauthRequestTypeRevoke, authMeta.RevocationEndpoint, values, nil, true)
 	if httpErr := (HTTPError{}); errors.As(err, &httpErr) && httpErr.IsStatus(http.StatusUnauthorized) {
 		err = nil
 	}

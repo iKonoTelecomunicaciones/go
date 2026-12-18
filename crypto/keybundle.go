@@ -8,13 +8,12 @@ package crypto
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/ptr"
 
 	"github.com/iKonoTelecomunicaciones/go/crypto/olm"
 	"github.com/iKonoTelecomunicaciones/go/event"
@@ -57,7 +56,7 @@ func (mach *OlmMachine) DownloadRoomKeyBundle(ctx context.Context, content *even
 	}
 	var bundle RoomKeyBundle
 	stream := content.File.DecryptStream(resp.Body)
-	err = json.NewDecoder(stream).Decode(&bundle)
+	err = json.UnmarshalRead(stream, &bundle)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode room key bundle: %w", err)
 	}
@@ -113,7 +112,7 @@ func (mach *OlmMachine) ImportRoomKeyFromBundleWithoutSaving(
 		ReceivedAt:    time.Now().UTC(),
 		MaxAge:        maxAge.Milliseconds(),
 		MaxMessages:   maxMessages,
-		SharedHistory: ptr.Ptr(true),
+		SharedHistory: new(true),
 		KeySource:     id.KeySourceForward,
 		SourceUser:    evt.Sender,
 	}, nil

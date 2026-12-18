@@ -3,8 +3,9 @@ package account
 
 import (
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
+	"slices"
 
 	"github.com/iKonoTelecomunicaciones/go/id"
 
@@ -24,13 +25,13 @@ const (
 // There is no tracking of sessions in an account.
 type Account struct {
 	IdKeys struct {
-		Ed25519    crypto.Ed25519KeyPair    `json:"ed25519,omitempty"`
-		Curve25519 crypto.Curve25519KeyPair `json:"curve25519,omitempty"`
+		Ed25519    crypto.Ed25519KeyPair    `json:"ed25519,omitzero"`
+		Curve25519 crypto.Curve25519KeyPair `json:"curve25519,omitzero"`
 	} `json:"identity_keys"`
 	OTKeys             []crypto.OneTimeKey `json:"one_time_keys"`
-	CurrentFallbackKey crypto.OneTimeKey   `json:"current_fallback_key,omitempty"`
-	PrevFallbackKey    crypto.OneTimeKey   `json:"prev_fallback_key,omitempty"`
-	NextOneTimeKeyID   uint32              `json:"next_one_time_key_id,omitempty"`
+	CurrentFallbackKey crypto.OneTimeKey   `json:"current_fallback_key,omitzero"`
+	PrevFallbackKey    crypto.OneTimeKey   `json:"prev_fallback_key,omitzero"`
+	NextOneTimeKeyID   uint32              `json:"next_one_time_key_id,omitzero"`
 	NumFallbackKeys    uint8               `json:"number_fallback_keys"`
 }
 
@@ -124,17 +125,17 @@ func (a *Account) MarkKeysAsPublished() {
 // of keys stored by this Account exceeds MaxOneTimeKeys then the older
 // keys are discarded.
 func (a *Account) GenOneTimeKeys(num uint) error {
-	for i := uint(0); i < num; i++ {
-		key := crypto.OneTimeKey{
-			Published: false,
-			ID:        a.NextOneTimeKeyID,
-		}
+	for range num {
 		newKP, err := crypto.Curve25519GenerateKey()
 		if err != nil {
 			return err
 		}
-		key.Key = newKP
 		a.NextOneTimeKeyID++
+		key := crypto.OneTimeKey{
+			Published: false,
+			ID:        a.NextOneTimeKeyID,
+			Key:       newKP,
+		}
 		a.OTKeys = append([]crypto.OneTimeKey{key}, a.OTKeys...)
 	}
 	if len(a.OTKeys) > MaxOneTimeKeys {
@@ -205,8 +206,7 @@ func (a *Account) RemoveOneTimeKeys(s olm.Session) error {
 	for curIndex := range a.OTKeys {
 		if a.OTKeys[curIndex].Key.PublicKey.Equal(toFind) {
 			//Remove and return
-			a.OTKeys[curIndex] = a.OTKeys[len(a.OTKeys)-1]
-			a.OTKeys = a.OTKeys[:len(a.OTKeys)-1]
+			a.OTKeys = slices.Delete(a.OTKeys, curIndex, curIndex+1)
 			return nil
 		}
 	}
@@ -218,16 +218,16 @@ func (a *Account) RemoveOneTimeKeys(s olm.Session) error {
 // in a.PrevFallbackKey overwriting any previous PrevFallbackKey.
 func (a *Account) GenFallbackKey() error {
 	a.PrevFallbackKey = a.CurrentFallbackKey
-	key := crypto.OneTimeKey{
-		Published: false,
-		ID:        a.NextOneTimeKeyID,
-	}
 	newKP, err := crypto.Curve25519GenerateKey()
 	if err != nil {
 		return err
 	}
-	key.Key = newKP
 	a.NextOneTimeKeyID++
+	key := crypto.OneTimeKey{
+		Published: false,
+		ID:        a.NextOneTimeKeyID,
+		Key:       newKP,
+	}
 	if a.NumFallbackKeys < 2 {
 		a.NumFallbackKeys++
 	}
@@ -326,8 +326,11 @@ func (a *Account) UnpickleLibOlm(buf []byte) error {
 		return err
 	}
 
+	if otkCount > uint32(MaxOneTimeKeys) {
+		return fmt.Errorf("unpickle account: too many one-time keys: %d", otkCount)
+	}
 	a.OTKeys = make([]crypto.OneTimeKey, otkCount)
-	for i := uint32(0); i < otkCount; i++ {
+	for i := range otkCount {
 		if err := a.OTKeys[i].UnpickleLibOlm(decoder); err != nil {
 			return err
 		}

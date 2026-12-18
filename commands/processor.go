@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exerrors"
 
 	mautrix "github.com/iKonoTelecomunicaciones/go"
 	"github.com/iKonoTelecomunicaciones/go/event"
@@ -53,14 +54,9 @@ func (proc *Processor[MetaType]) Process(ctx context.Context, evt *event.Event) 
 	defer func() {
 		panicErr := recover()
 		if panicErr != nil {
-			logEvt := log.Error().
-				Bytes(zerolog.ErrorStackFieldName, debug.Stack())
-			if realErr, ok := panicErr.(error); ok {
-				logEvt = logEvt.Err(realErr)
-			} else {
-				logEvt = logEvt.Any(zerolog.ErrorFieldName, panicErr)
-			}
-			logEvt.Msg("Panic in command handler")
+			log.Err(exerrors.RecoverToError(panicErr)).
+				Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
+				Msg("Panic in command handler")
 			_, err := proc.Client.SendReaction(ctx, evt.RoomID, evt.ID, "💥")
 			if err != nil {
 				log.Err(err).Msg("Failed to send reaction after panic")
@@ -111,6 +107,11 @@ func (proc *Processor[MetaType]) Process(ctx context.Context, evt *event.Event) 
 		// TODO allow unknown command handlers to be called?
 		// The client sent MSC4391 data, but the target command wasn't found
 		log.Debug().Msg("Didn't find handler for MSC4391 command")
+		return
+	}
+	if handler.Func == nil {
+		// TODO respond with help page for subcommands?
+		log.Debug().Msg("Called no-op command")
 		return
 	}
 

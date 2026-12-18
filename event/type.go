@@ -7,7 +7,8 @@
 package event
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 
@@ -113,8 +114,7 @@ func (et *Type) GuessClass() TypeClass {
 		StatePinnedEvents.Type, StateTombstone.Type, StateEncryption.Type, StateBridge.Type, StateHalfShotBridge.Type,
 		StateSpaceParent.Type, StateSpaceChild.Type, StatePolicyRoom.Type, StatePolicyServer.Type, StatePolicyUser.Type,
 		StateElementFunctionalMembers.Type, StateBeeperRoomFeatures.Type, StateBeeperDisappearingTimer.Type,
-		StateMSC4391BotCommand.Type, StateRoomPolicy.Type, StateUnstableRoomPolicy.Type, StateImagePack.Type,
-		StateUnstableImagePack.Type:
+		StateMSC4391BotCommand.Type, StateRoomPolicy.Type, StateImagePack.Type, StateUnstableImagePack.Type:
 		return StateEventType
 	case EphemeralEventReceipt.Type, EphemeralEventTyping.Type, EphemeralEventPresence.Type:
 		return EphemeralEventType
@@ -130,7 +130,8 @@ func (et *Type) GuessClass() TypeClass {
 		InRoomVerificationKey.Type, InRoomVerificationMAC.Type, InRoomVerificationCancel.Type,
 		CallInvite.Type, CallCandidates.Type, CallAnswer.Type, CallReject.Type, CallSelectAnswer.Type,
 		CallNegotiate.Type, CallHangup.Type, BeeperMessageStatus.Type, EventUnstablePollStart.Type, EventUnstablePollResponse.Type,
-		EventUnstablePollEnd.Type, BeeperTranscription.Type, BeeperDeleteChat.Type, BeeperAcceptMessageRequest.Type:
+		EventUnstablePollEnd.Type, BeeperTranscription.Type, BeeperViewLimitedMediaUpdate.Type,
+		BeeperDeleteChat.Type, BeeperBlockUser.Type, BeeperAcceptMessageRequest.Type:
 		return MessageEventType
 	case ToDeviceRoomKey.Type, ToDeviceRoomKeyRequest.Type, ToDeviceForwardedRoomKey.Type, ToDeviceRoomKeyWithheld.Type,
 		ToDeviceBeeperRoomKeyAck.Type, ToDeviceBeeperStreamSubscribe.Type, ToDeviceBeeperStreamUpdate.Type:
@@ -140,8 +141,8 @@ func (et *Type) GuessClass() TypeClass {
 	}
 }
 
-func (et *Type) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, &et.Type)
+func (et *Type) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	err := json.UnmarshalDecode(dec, &et.Type)
 	if err != nil {
 		return err
 	}
@@ -149,8 +150,8 @@ func (et *Type) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (et *Type) MarshalJSON() ([]byte, error) {
-	return json.Marshal(&et.Type)
+func (et Type) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return enc.WriteToken(jsontext.String(et.Type))
 }
 
 func (et *Type) UnmarshalText(data []byte) error {
@@ -197,8 +198,7 @@ var (
 	StateSpaceChild        = Type{"m.space.child", StateEventType}
 	StateSpaceParent       = Type{"m.space.parent", StateEventType}
 
-	StateRoomPolicy         = Type{"m.room.policy", StateEventType}
-	StateUnstableRoomPolicy = Type{"org.matrix.msc4284.policy", StateEventType}
+	StateRoomPolicy = Type{"m.room.policy", StateEventType}
 
 	StateImagePack         = Type{"m.room.image_pack", StateEventType}
 	StateUnstableImagePack = Type{"im.ponies.room_emotes", StateEventType}
@@ -242,11 +242,13 @@ var (
 	CallNegotiate    = Type{"m.call.negotiate", MessageEventType}
 	CallHangup       = Type{"m.call.hangup", MessageEventType}
 
-	BeeperMessageStatus        = Type{"com.beeper.message_send_status", MessageEventType}
-	BeeperTranscription        = Type{"com.beeper.transcription", MessageEventType}
-	BeeperDeleteChat           = Type{"com.beeper.delete_chat", MessageEventType}
-	BeeperAcceptMessageRequest = Type{"com.beeper.accept_message_request", MessageEventType}
-	BeeperSendState            = Type{"com.beeper.send_state", MessageEventType}
+	BeeperMessageStatus          = Type{"com.beeper.message_send_status", MessageEventType}
+	BeeperTranscription          = Type{"com.beeper.transcription", MessageEventType}
+	BeeperViewLimitedMediaUpdate = Type{"com.beeper.view_limited", MessageEventType}
+	BeeperDeleteChat             = Type{"com.beeper.delete_chat", MessageEventType}
+	BeeperAcceptMessageRequest   = Type{"com.beeper.accept_message_request", MessageEventType}
+	BeeperBlockUser              = Type{"com.beeper.block_user", MessageEventType}
+	BeeperSendState              = Type{"com.beeper.send_state", MessageEventType}
 
 	EventUnstablePollStart    = Type{Type: "org.matrix.msc3381.poll.start", Class: MessageEventType}
 	EventUnstablePollResponse = Type{Type: "org.matrix.msc3381.poll.response", Class: MessageEventType}
@@ -271,6 +273,7 @@ var (
 	AccountDataBeeperMute         = Type{"com.beeper.mute", AccountDataEventType}
 	AccountDataSpaceOrder         = Type{"org.matrix.msc3230.space_order", AccountDataEventType}
 	AccountDataPerMessageProfiles = Type{"fi.mau.msc4461.per_message_profiles.v3", AccountDataEventType}
+	AccountDataProfileAnnotations = Type{"dev.zirco.msc4441.profile_annotations", AccountDataEventType}
 
 	AccountDataImagePackRooms         = Type{"m.image_pack.rooms", AccountDataEventType}
 	AccountDataUnstableImagePackRooms = Type{"im.ponies.emote_rooms", AccountDataEventType}
@@ -293,6 +296,7 @@ var (
 	ToDeviceRoomKeyWithheld  = Type{"m.room_key.withheld", ToDeviceEventType}
 	ToDeviceSecretRequest    = Type{"m.secret.request", ToDeviceEventType}
 	ToDeviceSecretSend       = Type{"m.secret.send", ToDeviceEventType}
+	ToDeviceSecretPush       = Type{"io.element.msc4385.secret.push", ToDeviceEventType}
 	ToDeviceDummy            = Type{"m.dummy", ToDeviceEventType}
 
 	ToDeviceVerificationRequest = Type{"m.key.verification.request", ToDeviceEventType}

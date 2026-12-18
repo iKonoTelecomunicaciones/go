@@ -21,6 +21,7 @@ import (
 	"github.com/lib/pq"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
+	"go.mau.fi/util/exerrors"
 
 	mautrix "github.com/iKonoTelecomunicaciones/go"
 	"github.com/iKonoTelecomunicaciones/go/beeperstream"
@@ -115,7 +116,7 @@ func (helper *CryptoHelper) Init(ctx context.Context) error {
 	helper.mach.DeleteKeysOnDeviceDelete = encryptionConfig.DeleteKeys.DeleteOnDeviceDelete
 	helper.mach.DisableDeviceChangeKeyRotation = encryptionConfig.Rotation.DisableDeviceChangeKeyRotation
 	if encryptionConfig.DeleteKeys.PeriodicallyDeleteExpired {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(helper.bridge.Bridge.BackgroundCtx)
 		helper.cancelPeriodicDeleteLoop = cancel
 		go helper.mach.ExpiredKeyDeleteLoop(ctx)
 	}
@@ -148,7 +149,12 @@ func (helper *CryptoHelper) Init(ctx context.Context) error {
 		} else if !ok {
 			return nil
 		}
+		err = helper.repairOTKsIfNeeded(ctx)
+		if err != nil {
+			return err
+		}
 	} else {
+		helper.bridge.Bridge.DB.KV.Delete(ctx, "otk_repair_needed")
 		err = helper.ShareKeys(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to share device keys: %w", err)
@@ -157,6 +163,18 @@ func (helper *CryptoHelper) Init(ctx context.Context) error {
 	if helper.bridge.Config.Encryption.SelfSign {
 		if !helper.doSelfSign(ctx) {
 			return ExitError{34}
+		}
+	}
+	if helper.bridge.Config.Encryption.Appservice {
+		helper.log.Debug().Msg("End-to-bridge encryption is in appservice mode, registering event listeners and not starting syncer")
+		helper.bridge.AS.Registration.EphemeralEvents = true
+		helper.mach.AddAppserviceListener(helper.bridge.EventProcessor)
+		helper.bridge.EventProcessor.On(event.StateHistoryVisibility, helper.mach.HandleHistoryVisibility)
+		if helper.streams != nil {
+			err = helper.streams.InitAppservice(helper.bridge.EventProcessor)
+			if err != nil {
+				helper.log.Err(err).Msg("Failed to initialize beeper stream appservice listener")
+			}
 		}
 	}
 
@@ -356,7 +374,7 @@ func (helper *CryptoHelper) verifyKeysAreOnServer(ctx context.Context) (bool, er
 	})
 	if err != nil {
 		helper.log.WithLevel(zerolog.FatalLevel).Err(err).Msg("Failed to query own keys to make sure device still exists")
-		return false, fmt.Errorf("%w: failed to query own keys to make sure device still exists:%w", ExitError{33}, err)
+		return false, fmt.Errorf("%w: failed to query own keys to make sure device still exists: %w", ExitError{33}, err)
 	}
 	device, ok := resp.DeviceKeys[helper.client.UserID][helper.client.DeviceID]
 	if ok && len(device.Keys) > 0 {
@@ -366,25 +384,27 @@ func (helper *CryptoHelper) verifyKeysAreOnServer(ctx context.Context) (bool, er
 	return false, helper.Reset(ctx, false)
 }
 
+func (helper *CryptoHelper) repairOTKsIfNeeded(ctx context.Context) error {
+	if helper.bridge.Bridge.DB.KV.Get(ctx, "otk_repair_needed") != "true" {
+		return nil
+	}
+	err := helper.mach.RepairOneTimeKeys(ctx)
+	if err != nil {
+		return err
+	}
+	helper.bridge.Bridge.DB.KV.Set(ctx, "otk_repair_needed", "false")
+	return nil
+}
+
 func (helper *CryptoHelper) Start() {
 	if helper.bridge.Config.Encryption.Appservice {
-		helper.log.Debug().Msg("End-to-bridge encryption is in appservice mode, registering event listeners and not starting syncer")
-		helper.bridge.AS.Registration.EphemeralEvents = true
-		helper.mach.AddAppserviceListener(helper.bridge.EventProcessor)
-		helper.bridge.EventProcessor.On(event.StateHistoryVisibility, helper.mach.HandleHistoryVisibility)
-		if helper.streams != nil {
-			err := helper.streams.InitAppservice(helper.bridge.EventProcessor)
-			if err != nil {
-				helper.log.Err(err).Msg("Failed to initialize beeper stream appservice listener")
-			}
-		}
 		return
 	}
 	helper.syncDone.Add(1)
 	defer helper.syncDone.Done()
 	helper.log.Debug().Msg("Starting syncer for receiving to-device messages")
 	var ctx context.Context
-	ctx, helper.cancelSync = context.WithCancel(context.Background())
+	ctx, helper.cancelSync = context.WithCancel(helper.bridge.Bridge.BackgroundCtx)
 	err := helper.client.SyncWithContext(ctx)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		helper.log.WithLevel(zerolog.FatalLevel).Err(err).Msg("Fatal error syncing")
@@ -561,10 +581,9 @@ func (syncer *cryptoSyncer) ProcessResponse(ctx context.Context, resp *mautrix.R
 	go func() {
 		defer func() {
 			if err := recover(); err != nil {
-				syncer.Log.Error().
+				syncer.Log.Err(exerrors.RecoverToError(err)).
 					Str("since", since).
-					Interface("error", err).
-					Str("stack", string(debug.Stack())).
+					Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
 					Msg("Processing sync response panicked")
 			}
 			done <- struct{}{}

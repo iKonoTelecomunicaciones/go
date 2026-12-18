@@ -33,6 +33,10 @@ func (portal *PortalInternals) QueueEvent(ctx context.Context, evt portalEvent) 
 	return (*Portal)(portal).queueEvent(ctx, evt)
 }
 
+func (portal *PortalInternals) StartEventLoop() {
+	(*Portal)(portal).startEventLoop()
+}
+
 func (portal *PortalInternals) EventLoop() {
 	(*Portal)(portal).eventLoop()
 }
@@ -53,8 +57,12 @@ func (portal *PortalInternals) UnwrapBeeperSendState(ctx context.Context, evt *e
 	return (*Portal)(portal).unwrapBeeperSendState(ctx, evt)
 }
 
-func (portal *PortalInternals) SendSuccessStatus(ctx context.Context, evt *event.Event, streamOrder int64, newEventID id.EventID) {
-	(*Portal)(portal).sendSuccessStatus(ctx, evt, streamOrder, newEventID)
+func (portal *PortalInternals) WaitForReceiverLogin(ctx context.Context, login *UserLogin) bool {
+	return (*Portal)(portal).waitForReceiverLogin(ctx, login)
+}
+
+func (portal *PortalInternals) SendSuccessStatus(ctx context.Context, evt *event.Event, streamOrder int64, newEventID id.EventID, disappear *database.DisappearingSetting) {
+	(*Portal)(portal).sendSuccessStatus(ctx, evt, streamOrder, newEventID, disappear)
 }
 
 func (portal *PortalInternals) SendErrorStatus(ctx context.Context, evt *event.Event, err error) {
@@ -81,6 +89,10 @@ func (portal *PortalInternals) CallReadReceiptHandler(ctx context.Context, login
 	(*Portal)(portal).callReadReceiptHandler(ctx, login, rrClient, evt, userPortal)
 }
 
+func (portal *PortalInternals) StartDisappearingAfterRead(ctx context.Context, source *UserLogin, readUpTo, timestamp time.Time, fromMe bool) {
+	(*Portal)(portal).startDisappearingAfterRead(ctx, source, readUpTo, timestamp, fromMe)
+}
+
 func (portal *PortalInternals) HandleMatrixTyping(ctx context.Context, evt *event.Event) EventHandlingResult {
 	return (*Portal)(portal).handleMatrixTyping(ctx, evt)
 }
@@ -105,12 +117,16 @@ func (portal *PortalInternals) HandleMatrixMessage(ctx context.Context, sender *
 	return (*Portal)(portal).handleMatrixMessage(ctx, sender, origSender, evt)
 }
 
+func (portal *PortalInternals) ScheduleOutgoingDisappearingMessage(ctx context.Context, message *database.Message, ds database.DisappearingSetting) {
+	(*Portal)(portal).scheduleOutgoingDisappearingMessage(ctx, message, ds)
+}
+
 func (portal *PortalInternals) PendingMessageTimeoutLoop(ctx context.Context, cfg *OutgoingTimeoutConfig) {
 	(*Portal)(portal).pendingMessageTimeoutLoop(ctx, cfg)
 }
 
-func (portal *PortalInternals) CheckPendingMessages(ctx context.Context, cfg *OutgoingTimeoutConfig) {
-	(*Portal)(portal).checkPendingMessages(ctx, cfg)
+func (portal *PortalInternals) CheckPendingMessages(ctx context.Context, cfg *OutgoingTimeoutConfig) (stillPending bool) {
+	return (*Portal)(portal).checkPendingMessages(ctx, cfg)
 }
 
 func (portal *PortalInternals) HandleMatrixEdit(ctx context.Context, sender *UserLogin, origSender *OrigSender, evt *event.Event, content *event.MessageEventContent, caps *event.RoomFeatures) EventHandlingResult {
@@ -177,8 +193,8 @@ func (portal *PortalInternals) ApplyRelationMeta(ctx context.Context, content *e
 	(*Portal)(portal).applyRelationMeta(ctx, content, replyTo, threadRoot, prevThreadEvent)
 }
 
-func (portal *PortalInternals) SendConvertedMessage(ctx context.Context, source *UserLogin, id networkid.MessageID, intent MatrixAPI, senderID networkid.UserID, converted *ConvertedMessage, ts time.Time, streamOrder int64, logContext func(*zerolog.Event) *zerolog.Event) ([]*database.Message, EventHandlingResult) {
-	return (*Portal)(portal).sendConvertedMessage(ctx, source, id, intent, senderID, converted, ts, streamOrder, logContext)
+func (portal *PortalInternals) SendConvertedMessage(ctx context.Context, source *UserLogin, id networkid.MessageID, intent MatrixAPI, senderID networkid.UserID, converted *ConvertedMessage, ts time.Time, streamOrder int64, logContext func(*zerolog.Event) *zerolog.Event, save bool) ([]*database.Message, EventHandlingResult) {
+	return (*Portal)(portal).sendConvertedMessage(ctx, source, id, intent, senderID, converted, ts, streamOrder, logContext, save)
 }
 
 func (portal *PortalInternals) CheckPendingMessage(ctx context.Context, evt RemoteMessage) (bool, *database.Message) {
@@ -225,8 +241,8 @@ func (portal *PortalInternals) HandleRemoteReaction(ctx context.Context, source 
 	return (*Portal)(portal).handleRemoteReaction(ctx, source, evt)
 }
 
-func (portal *PortalInternals) SendConvertedReaction(ctx context.Context, senderID networkid.UserID, intent MatrixAPI, targetMessage *database.Message, emojiID networkid.EmojiID, emoji string, ts time.Time, dbMetadata any, extraContent map[string]any, logContext func(*zerolog.Event) *zerolog.Event) EventHandlingResult {
-	return (*Portal)(portal).sendConvertedReaction(ctx, senderID, intent, targetMessage, emojiID, emoji, ts, dbMetadata, extraContent, logContext)
+func (portal *PortalInternals) SendConvertedReaction(ctx context.Context, source *UserLogin, senderID networkid.UserID, intent MatrixAPI, targetMessage *database.Message, emojiID networkid.EmojiID, emoji string, ts time.Time, dbMetadata any, extraContent map[string]any, logContext func(*zerolog.Event) *zerolog.Event) EventHandlingResult {
+	return (*Portal)(portal).sendConvertedReaction(ctx, source, senderID, intent, targetMessage, emojiID, emoji, ts, dbMetadata, extraContent, logContext)
 }
 
 func (portal *PortalInternals) GetIntentForMXID(ctx context.Context, userID id.UserID) (MatrixAPI, error) {
@@ -341,8 +357,8 @@ func (portal *PortalInternals) UpdateChildBridgeInfo(ctx context.Context) {
 	(*Portal)(portal).updateChildBridgeInfo(ctx)
 }
 
-func (portal *PortalInternals) CreateMatrixRoomInLoop(ctx context.Context, source *UserLogin, info *ChatInfo, backfillBundle any, inviteReason string) error {
-	return (*Portal)(portal).createMatrixRoomInLoop(ctx, source, info, backfillBundle, inviteReason)
+func (portal *PortalInternals) CreateMatrixRoomInLoop(ctx context.Context, source *UserLogin, info *ChatInfo, backfillBundle any, inviteReason string, archiveIfOld bool) error {
+	return (*Portal)(portal).createMatrixRoomInLoop(ctx, source, info, backfillBundle, inviteReason, archiveIfOld)
 }
 
 func (portal *PortalInternals) AddToUserSpaces(ctx context.Context) {
@@ -357,8 +373,8 @@ func (portal *PortalInternals) RemoveMXID(ctx context.Context, alreadyLocked boo
 	return (*Portal)(portal).removeMXID(ctx, alreadyLocked)
 }
 
-func (portal *PortalInternals) RemoveInPortalCache(ctx context.Context) {
-	(*Portal)(portal).removeInPortalCache(ctx)
+func (portal *PortalInternals) RemoveInPortalCache(ctx context.Context, alreadyLocked bool) {
+	(*Portal)(portal).removeInPortalCache(ctx, alreadyLocked)
 }
 
 func (portal *PortalInternals) UnlockedDelete(ctx context.Context) error {
@@ -369,8 +385,8 @@ func (portal *PortalInternals) UnlockedDeleteCache() {
 	(*Portal)(portal).unlockedDeleteCache()
 }
 
-func (portal *PortalInternals) DoForwardBackfill(ctx context.Context, source *UserLogin, lastMessage *database.Message, bundledData any) {
-	(*Portal)(portal).doForwardBackfill(ctx, source, lastMessage, bundledData)
+func (portal *PortalInternals) DoForwardBackfill(ctx context.Context, source *UserLogin, lastMessage *database.Message, bundledData any) bool {
+	return (*Portal)(portal).doForwardBackfill(ctx, source, lastMessage, bundledData)
 }
 
 func (portal *PortalInternals) DoBackwardsBackfill(ctx context.Context, source *UserLogin, task *database.BackfillTask, resp *FetchMessagesResponse) (bool, error) {
@@ -413,12 +429,12 @@ func (portal *PortalInternals) UnlockedReID(ctx context.Context, target networki
 	return (*Portal)(portal).unlockedReID(ctx, target)
 }
 
-func (portal *PortalInternals) CreateParentAndAddToSpace(ctx context.Context, source *UserLogin) {
-	(*Portal)(portal).createParentAndAddToSpace(ctx, source)
+func (portal *PortalInternals) CreateParentAndAddToSpace(ctx context.Context, source *UserLogin, parent *Portal) {
+	(*Portal)(portal).createParentAndAddToSpace(ctx, source, parent)
 }
 
-func (portal *PortalInternals) AddToParentSpaceAndSave(ctx context.Context, save bool) {
-	(*Portal)(portal).addToParentSpaceAndSave(ctx, save)
+func (portal *PortalInternals) AddToParentSpaceAndSave(ctx context.Context, parent *Portal, save bool) {
+	(*Portal)(portal).addToParentSpaceAndSave(ctx, parent, save)
 }
 
 func (portal *PortalInternals) ToggleSpace(ctx context.Context, spaceID id.RoomID, canonical, remove bool) error {

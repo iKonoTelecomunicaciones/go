@@ -39,6 +39,9 @@ func ResolveIdentifier(
 	identifier string,
 	createChat bool,
 ) (*RespResolveIdentifier, error) {
+	if login.Client == nil || !login.Client.IsLoggedIn() {
+		return nil, bridgev2.ErrNotLoggedIn
+	}
 	api, ok := login.Client.(bridgev2.IdentifierResolvingNetworkAPI)
 	if !ok {
 		return nil, bridgev2.RespError(mautrix.MUnrecognized.WithMessage("This bridge does not support resolving identifiers"))
@@ -88,7 +91,7 @@ func ResolveIdentifier(
 	}
 	if resp.Ghost != nil {
 		if resp.UserInfo != nil {
-			resp.Ghost.UpdateInfo(ctx, resp.UserInfo)
+			resp.Ghost.UpdateInfo(zerolog.Ctx(ctx).WithContext(login.Bridge.BackgroundCtx), resp.UserInfo)
 		}
 		apiResp.Name = resp.Ghost.Name
 		apiResp.AvatarURL = resp.Ghost.AvatarMXC

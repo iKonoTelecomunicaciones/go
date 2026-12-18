@@ -8,8 +8,9 @@ package bridgev2
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -33,6 +34,13 @@ type ConvertedMessagePart struct {
 	Extra      map[string]any
 	DBMetadata any
 	DontBridge bool
+}
+
+func (cmp *ConvertedMessagePart) ToForward() *event.MSC4553Forwarded {
+	return (&event.Event{
+		Type:    cmp.Type,
+		Content: event.Content{Parsed: cmp.Content, Raw: cmp.Extra},
+	}).ToForward()
 }
 
 func (cmp *ConvertedMessagePart) ToEditPart(part *database.Message) *ConvertedEditPart {
@@ -199,7 +207,7 @@ type BridgeName struct {
 	BeeperBridgeType string `json:"beeper_bridge_type"`
 	// The default appservice port to use in the example config, defaults to 8080 if unset
 	// Official mautrix bridges will use ports defined in https://mau.fi/ports
-	DefaultPort uint16 `json:"default_port,omitempty"`
+	DefaultPort uint16 `json:"default_port,omitzero"`
 	// The default command prefix to use in the example config, defaults to NetworkID if unset. Must include the ! prefix.
 	DefaultCommandPrefix string `json:"default_command_prefix,omitempty"`
 }
@@ -311,6 +319,16 @@ type ConfigValidatingNetwork interface {
 	ValidateConfig() error
 }
 
+// ProxyingNetwork is an optional interface that network connectors implement if they route remote
+// network connections through the proxy returned by [Bridge.GetProxy].
+//
+// The bridge refuses to start if a proxy is configured and the network connector doesn't implement this,
+// so that traffic isn't silently sent without the proxy.
+type ProxyingNetwork interface {
+	NetworkConnector
+	SupportsProxy()
+}
+
 // MaxFileSizeingNetwork is an optional interface that network connectors can implement
 // to find out the maximum file size that can be uploaded to Matrix.
 //
@@ -331,11 +349,17 @@ type NetworkResettingNetwork interface {
 	ResetNetworkConnections()
 }
 
+type SplitPortalMigratingNetwork interface {
+	NetworkConnector
+	PreSplitPortalMigrate(context.Context) error
+}
+
 type RemoteEchoHandler func(RemoteMessage, *database.Message) (bool, error)
 
 type MatrixMessageResponse struct {
 	DB          *database.Message
 	StreamOrder int64
+	Disappear   *database.DisappearingSetting
 	// If Pending is set, the bridge will not save the provided message to the database.
 	// This should only be used if AddPendingToSave has been called.
 	Pending bool
@@ -364,6 +388,24 @@ type OutgoingTimeoutSuppressingNetworkAPI interface {
 	SuppressOutgoingTimeouts() bool
 }
 
+// MatrixSendError contains the details of a failed attempt to send a remote event to Matrix.
+type MatrixSendError struct {
+	Portal    *Portal
+	Intent    MatrixAPI
+	EventType event.Type
+	Err       error
+}
+
+// MatrixSendErrorHandlingNetworkAPI is an optional interface that network connectors can implement to
+// repair room state when sending a remote event to Matrix fails, e.g. fix power levels after M_FORBIDDEN.
+type MatrixSendErrorHandlingNetworkAPI interface {
+	NetworkAPI
+	// HandleMatrixSendError is called when sending a remote event to Matrix fails.
+	// If it returns true, the send is retried once with a new transaction ID, so it should only
+	// return true for errors where the homeserver definitely didn't accept the event.
+	HandleMatrixSendError(ctx context.Context, sendErr *MatrixSendError) (retry bool)
+}
+
 type NetworkGeneralCapabilities struct {
 	// Does the network connector support disappearing messages?
 	// This flag enables the message disappearing loop in the bridge.
@@ -384,6 +426,11 @@ type NetworkGeneralCapabilities struct {
 	// When a portal has a parent space which has its own parent, should the `network` field
 	// in `m.bridge` events be set to the top-level space or the immediate parent?
 	NetworkIsImmediateParent bool
+	// If set, HandleMatrixTyping is called again at this interval for users who are still typing.
+	// This should be set for networks where typing notifications expire unless they're repeated.
+	TypingRepeatInterval time.Duration
+	// Should Matrix redactions of a single message part delete all parts of that message?
+	DeleteAllParts bool
 }
 
 // NetworkAPI is an interface representing a remote network client for a single user login.
@@ -437,9 +484,25 @@ type NetworkAPIWithUserID interface {
 	GetUserID() networkid.UserID
 }
 
+// ChallengeProvidingNetworkAPI is an optional interface for network clients where the remote network
+// can ask the user to complete an interactive check (e.g. a captcha) on an existing login.
+//
+// Connectors that implement this should set [status.InfoKeyChallenge] in their bridge state while
+// a challenge is pending, so that clients know to call the challenge provisioning endpoint.
+type ChallengeProvidingNetworkAPI interface {
+	NetworkAPI
+	// Challenge returns a login process for resolving the pending challenge, or nil if there isn't one.
+	// It's called on every challenge request, including when an existing process is reused and the new one
+	// is cancelled right away, so it must be cheap and must not invalidate other processes.
+	//
+	// The process must not create a new login or log out the existing one, even if it's cancelled.
+	// When the challenge is resolved, the final step must be a complete step with this login's ID.
+	Challenge(ctx context.Context) (LoginProcess, error)
+}
+
 type ConnectBackgroundParams struct {
 	// RawData is the raw data in the push that triggered the background connection.
-	RawData json.RawMessage
+	RawData jsontext.Value
 	// ExtraData is the data returned by [PushParsingNetwork.ParsePushNotification].
 	// It's only present for native pushes. Relayed pushes will only have the raw data.
 	ExtraData any
@@ -452,13 +515,6 @@ type BackgroundSyncingNetworkAPI interface {
 	// The client should connect to the remote network, handle pending messages, and then disconnect.
 	// This call should block until the entire sync is complete and the client is disconnected.
 	ConnectBackground(ctx context.Context, params *ConnectBackgroundParams) error
-}
-
-// CredentialExportingNetworkAPI is an optional interface that networks connectors can implement to support export of
-// the credentials associated with that login. Credential type is bridge specific.
-type CredentialExportingNetworkAPI interface {
-	NetworkAPI
-	ExportCredentials(ctx context.Context) any
 }
 
 // FetchMessagesParams contains the parameters for a message history pagination request.
@@ -513,6 +569,45 @@ type BackfillReaction struct {
 	DBMetadata   any
 }
 
+// BackfillPollVote is a vote on a poll that is included in a backfilled message.
+type BackfillPollVote struct {
+	// The network ID of the vote. It's stored as a message, so it shouldn't collide with message IDs.
+	ID networkid.MessageID
+	// Optional part of the message that the vote targets.
+	// If nil, the vote targets the first part of the message.
+	TargetPart *networkid.PartID
+	// Optional timestamp for the vote.
+	// If unset, the vote will have a fake timestamp that is slightly after the message timestamp.
+	Timestamp time.Time
+
+	Sender EventSender
+	// The IDs of the selected answers.
+	Answers      []string
+	ExtraContent map[string]any
+	DBMetadata   any
+}
+
+func (vote *BackfillPollVote) toConvertedMessage(target id.EventID) *ConvertedMessage {
+	extra := make(map[string]any, len(vote.ExtraContent)+1)
+	maps.Copy(extra, vote.ExtraContent)
+	extra["org.matrix.msc3381.poll.response"] = map[string]any{
+		"answers": vote.Answers,
+	}
+	return &ConvertedMessage{
+		Parts: []*ConvertedMessagePart{{
+			Type: event.EventUnstablePollResponse,
+			Content: &event.MessageEventContent{
+				RelatesTo: &event.RelatesTo{
+					Type:    event.RelReference,
+					EventID: target,
+				},
+			},
+			Extra:      extra,
+			DBMetadata: vote.DBMetadata,
+		}},
+	}
+}
+
 // BackfillMessage is an individual message in a history pagination request.
 type BackfillMessage struct {
 	*ConvertedMessage
@@ -522,6 +617,7 @@ type BackfillMessage struct {
 	Timestamp   time.Time
 	StreamOrder int64
 	Reactions   []*BackfillReaction
+	PollVotes   []*BackfillPollVote
 
 	ShouldBackfillThread bool
 	LastThreadMessage    networkid.MessageID
@@ -574,11 +670,18 @@ type FetchMessagesResponse struct {
 	// This field is required. If it is false, FetchMessages will not be called again.
 	HasMore bool
 	// Whether the batch contains new messages rather than old ones.
-	// Cursor, HasMore and the progress fields will be ignored when this is present.
+	// Cursor, HasMore and the progress fields will be ignored when this is present,
+	// unless UpdateBackfillTask is set on an initial backfill (FetchMessagesParams.AnchorMessage == nil).
 	Forward bool
+	// When set on an initial forward backfill (Forward == true and FetchMessagesParams.AnchorMessage == nil),
+	// Cursor and HasMore are applied to the portal's backwards backfill task.
+	UpdateBackfillTask bool
 	// When sending forward backfill (or the first batch in a room), this field can be set
 	// to mark the messages as read immediately after backfilling.
 	MarkRead bool
+	// When sending forward backfill (or the first batch in a room) without MarkRead, this field can be set to mark messages
+	// up to this timestamp as read after backfilling.
+	ReadUpTo time.Time
 
 	// If further fetches require requests that take longer than normal message fetches, this can be set to true.
 	// The bridge will then skip this portal in the backfill queue and only paginate further if the user requests it.
@@ -674,13 +777,40 @@ type ReadReceiptHandlingNetworkAPI interface {
 	HandleMatrixReadReceipt(ctx context.Context, msg *MatrixReadReceipt) error
 }
 
+type ViewLimitedMediaHandlingNetworkAPI interface {
+	NetworkAPI
+	HandleMatrixViewLimitedMedia(context.Context, *MatrixViewLimitedMedia) error
+}
+
+// PollResultsFetchingNetworkAPI is an optional interface that network connectors can implement
+// to let clients fetch the current results of a poll from the remote network.
+// This is meant for networks where individual votes can't be bridged as poll response events.
+type PollResultsFetchingNetworkAPI interface {
+	NetworkAPI
+	FetchPollResults(ctx context.Context, portal *Portal, msg *database.Message) (*PollResults, error)
+}
+
+type PollResults struct {
+	Closed      bool                `json:"closed"`
+	TotalVoters int                 `json:"total_voters"`
+	Answers     []*PollAnswerResult `json:"answers"`
+}
+
+type PollAnswerResult struct {
+	ID               string             `json:"id"`
+	Voters           int                `json:"voters"`
+	Chosen           bool               `json:"chosen,omitzero"`
+	RecentVoters     []networkid.UserID `json:"-"`
+	RecentVoterMXIDs []id.UserID        `json:"recent_voters,omitempty"`
+}
+
 // ChatViewingNetworkAPI is an optional interface that network connectors can implement to handle viewing chat status.
 type ChatViewingNetworkAPI interface {
 	NetworkAPI
 	// HandleMatrixViewingChat is called when the user opens a portal room.
-	// This will never be called by the standard appservice connector,
+	// The standard appservice connector calls this through the provisioning API,
 	// as Matrix doesn't have any standard way of signaling chat open status.
-	// Clients are expected to call this every 5 seconds. There is no signal for closing a chat.
+	// Clients are expected to repeat it while the chat stays open. A nil portal means the user stopped viewing.
 	HandleMatrixViewingChat(ctx context.Context, msg *MatrixViewingChat) error
 }
 
@@ -762,6 +892,14 @@ type MessageRequestAcceptingNetworkAPI interface {
 	HandleMatrixAcceptMessageRequest(ctx context.Context, msg *MatrixAcceptMessageRequest) error
 }
 
+// UserBlockingNetworkAPI is an optional interface that network connectors
+// can implement to block and unblock users on the remote network.
+type UserBlockingNetworkAPI interface {
+	NetworkAPI
+	// HandleMatrixBlockUser is called when the user blocks a remote user.
+	HandleMatrixBlockUser(ctx context.Context, msg *MatrixBlockUser) error
+}
+
 type ResolveIdentifierResponse struct {
 	// Ghost is the ghost of the user that the identifier resolves to.
 	// This field should be set whenever possible. However, it is not required,
@@ -798,7 +936,7 @@ type CreateChatResponse struct {
 type CreateChatFailedParticipant struct {
 	Reason          string         `json:"reason"`
 	InviteEventType string         `json:"invite_event_type,omitempty"`
-	InviteContent   *event.Content `json:"invite_content,omitempty"`
+	InviteContent   *event.Content `json:"invite_content,omitzero"`
 
 	UserMXID   id.UserID `json:"user_mxid,omitempty"`
 	DMRoomMXID id.RoomID `json:"dm_room_mxid,omitempty"`
@@ -857,7 +995,8 @@ type AltTargetFindingNetworkAPI interface {
 type ProvisioningCapabilities struct {
 	ResolveIdentifier ResolveIdentifierCapabilities    `json:"resolve_identifier"`
 	GroupCreation     map[string]GroupTypeCapabilities `json:"group_creation"`
-	ImagePackImport   bool                             `json:"image_pack_import,omitempty"`
+	ImagePackImport   bool                             `json:"image_pack_import,omitzero"`
+	ProfileUpdate     bool                             `json:"profile_update,omitzero"`
 }
 
 type ResolveIdentifierCapabilities struct {
@@ -895,14 +1034,14 @@ type GroupFieldCapability struct {
 	// as the allowed flag can't be enforced properly when creating a group for an existing Matrix room.
 	Allowed bool `json:"allowed"`
 	// Is setting this field mandatory for the creation to succeed?
-	Required bool `json:"required,omitempty"`
+	Required bool `json:"required,omitzero"`
 	// The minimum/maximum length of the field, if applicable.
 	// For members, length means the number of members excluding the creator.
-	MinLength int `json:"min_length,omitempty"`
-	MaxLength int `json:"max_length,omitempty"`
+	MinLength int `json:"min_length,omitzero"`
+	MaxLength int `json:"max_length,omitzero"`
 
 	// Only for the disappear field: allowed disappearing settings
-	DisappearSettings *event.DisappearingTimerCapability `json:"settings,omitempty"`
+	DisappearSettings *event.DisappearingTimerCapability `json:"settings,omitzero"`
 
 	// This can be used to tell provisionutil not to call ValidateUserID on each participant.
 	// It only meant to allow hacks where ResolveIdentifier returns a fake ID that isn't actually valid for MXIDs.
@@ -915,12 +1054,12 @@ type GroupCreateParams struct {
 	Username string `json:"username,omitempty"`
 	// Clients may also provide MXIDs here, but provisionutil will normalize them, so bridges only need to handle network IDs
 	Participants []networkid.UserID   `json:"participants,omitempty"`
-	Parent       *networkid.PortalKey `json:"parent,omitempty"`
+	Parent       *networkid.PortalKey `json:"parent,omitzero"`
 
-	Name      *event.RoomNameEventContent    `json:"name,omitempty"`
-	Avatar    *event.RoomAvatarEventContent  `json:"avatar,omitempty"`
-	Topic     *event.TopicEventContent       `json:"topic,omitempty"`
-	Disappear *event.BeeperDisappearingTimer `json:"disappear,omitempty"`
+	Name      *event.RoomNameEventContent    `json:"name,omitzero"`
+	Avatar    *event.RoomAvatarEventContent  `json:"avatar,omitzero"`
+	Topic     *event.TopicEventContent       `json:"topic,omitzero"`
+	Disappear *event.BeeperDisappearingTimer `json:"disappear,omitzero"`
 
 	// An existing room ID to bridge to. If unset, a new room will be created.
 	RoomID id.RoomID `json:"room_id,omitempty"`
@@ -967,6 +1106,16 @@ type MatrixMembershipChange struct {
 
 type MatrixMembershipResult struct {
 	RedirectTo networkid.UserID
+}
+
+type ProfileUpdateParams struct {
+	Name   *string              `json:"name,omitzero"`
+	Avatar *id.ContentURIString `json:"avatar,omitzero"`
+}
+
+type ProfileUpdatingNetworkAPI interface {
+	NetworkAPI
+	UpdateProfile(ctx context.Context, params *ProfileUpdateParams) error
 }
 
 type MembershipHandlingNetworkAPI interface {
@@ -1049,7 +1198,8 @@ type WebPushConfig struct {
 }
 
 type FCMPushConfig struct {
-	SenderID string `json:"sender_id"`
+	SenderID  string         `json:"sender_id"`
+	LegacyIID jsontext.Value `json:"legacy_iid,omitempty"`
 }
 
 type APNsPushConfig struct {
@@ -1057,12 +1207,12 @@ type APNsPushConfig struct {
 }
 
 type PushConfig struct {
-	Web  *WebPushConfig  `json:"web,omitempty"`
-	FCM  *FCMPushConfig  `json:"fcm,omitempty"`
-	APNs *APNsPushConfig `json:"apns,omitempty"`
+	Web  *WebPushConfig  `json:"web,omitzero"`
+	FCM  *FCMPushConfig  `json:"fcm,omitzero"`
+	APNs *APNsPushConfig `json:"apns,omitzero"`
 	// If Native is true, it means the network supports registering for pushes
 	// that are delivered directly to the app without the use of a push relay.
-	Native bool `json:"native,omitempty"`
+	Native bool `json:"native,omitzero"`
 }
 
 // PushableNetworkAPI is an optional interface that network connectors can implement
@@ -1076,6 +1226,15 @@ type PushableNetworkAPI interface {
 	GetPushConfigs() *PushConfig
 }
 
+// PushUnregisteringNetworkAPI is an optional extension interface for PushableNetworkAPI
+// that network connectors can implement to clear any push state when the wrapper app stops using push.
+type PushUnregisteringNetworkAPI interface {
+	PushableNetworkAPI
+
+	// UnregisterPushNotifications is called when the wrapper app has stopped using push notifications for this login.
+	UnregisterPushNotifications(ctx context.Context) error
+}
+
 // PushParsingNetwork is an optional interface that network connectors can implement
 // to support parsing native push notifications from networks.
 type PushParsingNetwork interface {
@@ -1083,7 +1242,7 @@ type PushParsingNetwork interface {
 
 	// ParsePushNotification is called when a native push is received.
 	// It must return the corresponding user login ID to wake up, plus optionally data to pass to the wakeup call.
-	ParsePushNotification(ctx context.Context, data json.RawMessage) (networkid.UserLoginID, any, error)
+	ParsePushNotification(ctx context.Context, data jsontext.Value) (networkid.UserLoginID, any, error)
 }
 
 type ImportedImagePack struct {
@@ -1101,6 +1260,17 @@ type StickerImportingNetworkAPI interface {
 
 	DownloadImagePack(ctx context.Context, url string) (*ImportedImagePack, error)
 	ListImagePacks(ctx context.Context) ([]*event.ImagePackMetadata, error)
+}
+
+type ResolvedMedia struct {
+	Edit *ConvertedEditPart
+	// TODO field for raw event response
+}
+
+type MediaResolvingNetworkAPI interface {
+	NetworkAPI
+
+	ResolveMedia(ctx context.Context, portal *Portal, msg *database.Message, unresolvedMedia jsontext.Value) (*ResolvedMedia, error)
 }
 
 type RemoteEventType int
@@ -1189,6 +1359,11 @@ type RemoteEventWithUncertainPortalReceiver interface {
 	PortalReceiverIsUncertain() bool
 }
 
+type RemoteEventForExistingPortalsOnly interface {
+	RemoteEvent
+	OnlyExistingPortals() bool
+}
+
 type RemoteEventWithUncertainPortalReceiverFetcher interface {
 	RemoteEventWithUncertainPortalReceiver
 	FetchCertainPortalKey(context.Context) networkid.PortalKey
@@ -1199,14 +1374,24 @@ type RemotePreHandler interface {
 	PreHandle(ctx context.Context, portal *Portal)
 }
 
+type RemotePreHandlerWithResult interface {
+	RemoteEvent
+	PreHandleWithResult(ctx context.Context, portal *Portal) *EventHandlingResult
+}
+
 type RemotePostHandler interface {
 	RemoteEvent
 	PostHandle(ctx context.Context, portal *Portal)
 }
 
+type RemotePostHandlerWithResult interface {
+	RemoteEvent
+	PostHandleWithResult(ctx context.Context, portal *Portal, res EventHandlingResult) EventHandlingResult
+}
+
 type RemoteChatInfoChange interface {
 	RemoteEvent
-	GetChatInfoChange(ctx context.Context) (*ChatInfoChange, error)
+	GetChatInfoChange(ctx context.Context, portal *Portal) (*ChatInfoChange, error)
 }
 
 type RemoteChatResync interface {
@@ -1376,6 +1561,11 @@ type RemoteReadReceiptWithStreamOrder interface {
 	GetReadUpToStreamOrder() int64
 }
 
+type RemoteReadReceiptWithThread interface {
+	RemoteReadReceipt
+	GetReceiptThread() networkid.MessageID
+}
+
 type RemoteDeliveryReceipt interface {
 	RemoteEvent
 	GetReceiptTargets() []networkid.MessageID
@@ -1511,6 +1701,12 @@ type MatrixReadReceipt struct {
 	Implicit bool
 }
 
+type MatrixViewLimitedMedia struct {
+	Portal  *Portal
+	Message *database.Message
+	Content *event.BeeperViewLimitedMedia
+}
+
 type MatrixTyping struct {
 	Portal   *Portal
 	IsTyping bool
@@ -1523,6 +1719,7 @@ type MatrixViewingChat struct {
 }
 
 type MatrixDeleteChat = MatrixEventBase[*event.BeeperChatDeleteEventContent]
+type MatrixBlockUser = MatrixEventBase[*event.BeeperBlockUserEventContent]
 type MatrixAcceptMessageRequest = MatrixEventBase[*event.BeeperAcceptMessageRequestEventContent]
 type MatrixMarkedUnread = MatrixRoomMeta[*event.MarkedUnreadEventContent]
 type MatrixMute = MatrixRoomMeta[*event.BeeperMuteEventContent]

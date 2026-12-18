@@ -31,8 +31,12 @@ type ReqResetPassword struct {
 //
 // https://matrix-org.github.io/synapse/latest/admin_api/user_admin_api.html#reset-password
 func (cli *Client) ResetPassword(ctx context.Context, req ReqResetPassword) error {
-	reqURL := cli.BuildAdminURL("v1", "reset_password", req.UserID)
-	_, err := cli.Client.MakeRequest(ctx, http.MethodPost, reqURL, &req, nil)
+	_, err := cli.Client.MakeFullRequest(ctx, mautrix.FullRequest{
+		Method:           http.MethodPost,
+		URL:              cli.BuildAdminURL("v1", "reset_password", req.UserID),
+		RequestJSON:      &req,
+		SensitiveContent: true,
+	})
 	return err
 }
 
@@ -121,11 +125,11 @@ func (cli *Client) SuspendAccount(ctx context.Context, userID id.UserID, req Req
 
 type ReqCreateOrModifyAccount struct {
 	Password      string `json:"password,omitempty"`
-	LogoutDevices *bool  `json:"logout_devices,omitempty"`
+	LogoutDevices *bool  `json:"logout_devices,omitzero"`
 
-	Deactivated *bool `json:"deactivated,omitempty"`
-	Admin       *bool `json:"admin,omitempty"`
-	Locked      *bool `json:"locked,omitempty"`
+	Deactivated *bool `json:"deactivated,omitzero"`
+	Admin       *bool `json:"admin,omitzero"`
+	Locked      *bool `json:"locked,omitzero"`
 
 	Displayname string              `json:"displayname,omitempty"`
 	AvatarURL   id.ContentURIString `json:"avatar_url,omitempty"`
@@ -136,8 +140,12 @@ type ReqCreateOrModifyAccount struct {
 //
 // https://matrix-org.github.io/synapse/latest/admin_api/user_admin_api.html#create-or-modify-account
 func (cli *Client) CreateOrModifyAccount(ctx context.Context, userID id.UserID, req ReqCreateOrModifyAccount) error {
-	reqURL := cli.BuildAdminURL("v2", "users", userID)
-	_, err := cli.Client.MakeRequest(ctx, http.MethodPut, reqURL, &req, nil)
+	_, err := cli.Client.MakeFullRequest(ctx, mautrix.FullRequest{
+		Method:           http.MethodPut,
+		URL:              cli.BuildAdminURL("v2", "users", userID),
+		RequestJSON:      &req,
+		SensitiveContent: req.Password != "",
+	})
 	return err
 }
 
@@ -183,9 +191,9 @@ type ReqRedactUser struct {
 	Reason string `json:"reason,omitempty"`
 	// a limit on the number of the user’s events to search for ones that can be redacted (events are redacted newest to
 	// oldest) in each room, defaults to 1000 if not provided.
-	Limit int `json:"limit,omitempty"`
+	Limit int `json:"limit,omitzero"`
 	// If set to true, the admin user is used to issue the redactions, rather than puppeting the user
-	UseAdmin bool `json:"use_admin,omitempty"`
+	UseAdmin bool `json:"use_admin,omitzero"`
 }
 
 type RespRedactUser struct {
