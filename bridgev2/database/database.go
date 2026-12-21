@@ -17,18 +17,19 @@ import (
 type Database struct {
 	*dbutil.Database
 
-	BridgeID            networkid.BridgeID
-	Portal              *PortalQuery
-	Ghost               *GhostQuery
-	Message             *MessageQuery
-	DisappearingMessage *DisappearingMessageQuery
-	Reaction            *ReactionQuery
-	User                *UserQuery
-	UserLogin           *UserLoginQuery
-	UserPortal          *UserPortalQuery
-	BackfillTask        *BackfillTaskQuery
-	KV                  *KVQuery
-	PublicMedia         *PublicMediaQuery
+	BridgeID             networkid.BridgeID
+	Portal               *PortalQuery
+	Ghost                *GhostQuery
+	Message              *MessageQuery
+	DisappearingMessage  *DisappearingMessageQuery
+	Reaction             *ReactionQuery
+	User                 *UserQuery
+	UserLogin            *UserLoginQuery
+	UserPortal           *UserPortalQuery
+	BackfillTask         *BackfillTaskQuery
+	KV                   *KVQuery
+	PublicMedia          *PublicMediaQuery
+	EncryptedDirectMedia *EncryptedDirectMediaQuery
 }
 
 type MetaMerger interface {
@@ -142,6 +143,12 @@ func New(bridgeID networkid.BridgeID, mt MetaTypes, db *dbutil.Database) *Databa
 				return &PublicMedia{}
 			}),
 		},
+		EncryptedDirectMedia: &EncryptedDirectMediaQuery{
+			BridgeID: bridgeID,
+			QueryHelper: dbutil.MakeQueryHelper(db, func(_ *dbutil.QueryHelper[*EncryptedDirectMedia]) *EncryptedDirectMedia {
+				return &EncryptedDirectMedia{}
+			}),
+		},
 	}
 }
 
@@ -150,5 +157,13 @@ func ensureBridgeIDMatches(ptr *networkid.BridgeID, expected networkid.BridgeID)
 		*ptr = expected
 	} else if *ptr != expected {
 		panic("bridge ID mismatch")
+	}
+}
+
+func ensurePortalKeyMatches(ptr *networkid.PortalKey, expected networkid.PortalKey) {
+	if *ptr == (networkid.PortalKey{}) {
+		*ptr = expected
+	} else if *ptr != expected {
+		panic("portal key mismatch")
 	}
 }

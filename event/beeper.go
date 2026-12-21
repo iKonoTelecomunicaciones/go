@@ -7,9 +7,11 @@
 package event
 
 import (
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"html"
 	"regexp"
@@ -17,6 +19,7 @@ import (
 	"strings"
 
 	"go.mau.fi/util/jsonbytes"
+	"go.mau.fi/util/jsontime"
 
 	"github.com/iKonoTelecomunicaciones/go/id"
 )
@@ -59,11 +62,13 @@ type BeeperMessageStatusEventContent struct {
 
 	MutateEventKey string `json:"mutate_event_key,omitempty"`
 
+	DisappearingTimer *BeeperDisappearingTimer `json:"disappearing_timer,omitzero"`
+
 	// Indicates the set of users to whom the event was delivered. If nil, then
 	// the client should not expect delivered status at any later point. If not
 	// nil (even if empty), this field indicates which users the event was
 	// delivered to.
-	DeliveredToUsers *[]id.UserID `json:"delivered_to_users,omitempty"`
+	DeliveredToUsers *[]id.UserID `json:"delivered_to_users,omitzero"`
 }
 
 type BeeperRelatesTo struct {
@@ -75,7 +80,41 @@ type BeeperRelatesTo struct {
 type BeeperTranscriptionEventContent struct {
 	Text      []ExtensibleText `json:"m.text,omitempty"`
 	Model     string           `json:"com.beeper.transcription.model,omitempty"`
-	RelatesTo BeeperRelatesTo  `json:"com.beeper.relates_to,omitempty"`
+	RelatesTo BeeperRelatesTo  `json:"com.beeper.relates_to"`
+}
+
+type BeeperViewLimitedMedia struct {
+	Type  string                `json:"type"`
+	Count int                   `json:"count,omitzero"`
+	Time  jsontime.Milliseconds `json:"time,omitzero"`
+}
+
+func (b *BeeperViewLimitedMedia) Hash() []byte {
+	if b == nil || (b.Type == "" && b.Count == 0 && b.Time.IsZero()) {
+		return nil
+	}
+	hasher := sha256.New()
+	hasher.Write([]byte(b.Type))
+	hashInt(hasher, "count", b.Count)
+	hashInt(hasher, "time", b.Time.Milliseconds())
+	return hasher.Sum(nil)
+}
+
+type BeeperViewLimitedMediaUpdateContent struct {
+	RemainingCount int       `json:"remaining_count"`
+	RelatesTo      RelatesTo `json:"m.relates_to"`
+}
+
+func (content *BeeperViewLimitedMediaUpdateContent) GetRelatesTo() *RelatesTo {
+	return &content.RelatesTo
+}
+
+func (content *BeeperViewLimitedMediaUpdateContent) OptionalGetRelatesTo() *RelatesTo {
+	return &content.RelatesTo
+}
+
+func (content *BeeperViewLimitedMediaUpdateContent) SetRelatesTo(rel *RelatesTo) {
+	content.RelatesTo = *rel
 }
 
 type BeeperRetryMetadata struct {
@@ -91,8 +130,13 @@ type BeeperRoomKeyAckEventContent struct {
 }
 
 type BeeperChatDeleteEventContent struct {
-	DeleteForEveryone  bool `json:"delete_for_everyone,omitempty"`
-	FromMessageRequest bool `json:"from_message_request,omitempty"`
+	DeleteForEveryone  bool `json:"delete_for_everyone,omitzero"`
+	FromMessageRequest bool `json:"from_message_request,omitzero"`
+}
+
+type BeeperBlockUserEventContent struct {
+	Block      bool `json:"block"`
+	ReportSpam bool `json:"report_spam,omitzero"`
 }
 
 type BeeperAcceptMessageRequestEventContent struct {
@@ -108,10 +152,10 @@ type BeeperSendStateEventContent struct {
 
 type IntOrString int
 
-func (ios *IntOrString) UnmarshalJSON(data []byte) error {
-	if len(data) > 0 && data[0] == '"' {
+func (ios *IntOrString) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if dec.PeekKind() == jsontext.KindString {
 		var str string
-		err := json.Unmarshal(data, &str)
+		err := json.UnmarshalDecode(dec, &str)
 		if err != nil {
 			return err
 		}
@@ -122,7 +166,7 @@ func (ios *IntOrString) UnmarshalJSON(data []byte) error {
 		*ios = IntOrString(intVal)
 		return nil
 	}
-	return json.Unmarshal(data, (*int)(ios))
+	return json.UnmarshalDecode(dec, (*int)(ios))
 }
 
 type LinkPreview struct {
@@ -134,10 +178,12 @@ type LinkPreview struct {
 
 	ImageURL id.ContentURIString `json:"og:image,omitempty"`
 
-	ImageSize   IntOrString `json:"matrix:image:size,omitempty"`
-	ImageWidth  IntOrString `json:"og:image:width,omitempty"`
-	ImageHeight IntOrString `json:"og:image:height,omitempty"`
+	ImageSize   IntOrString `json:"matrix:image:size,omitempty,omitzero"`
+	ImageWidth  IntOrString `json:"og:image:width,omitempty,omitzero"`
+	ImageHeight IntOrString `json:"og:image:height,omitempty,omitzero"`
 	ImageType   string      `json:"og:image:type,omitempty"`
+
+	Extra map[string]any `json:",embed,unknown"`
 }
 
 // BeeperLinkPreview contains the data for a bundled URL preview as specified in MSC4095
@@ -147,8 +193,34 @@ type BeeperLinkPreview struct {
 	LinkPreview
 
 	MatchedURL      string             `json:"matched_url,omitempty"`
-	ImageEncryption *EncryptedFileInfo `json:"beeper:image:encryption,omitempty"`
+	ImageEncryption *EncryptedFileInfo `json:"beeper:image:encryption,omitzero"`
 	ImageBlurhash   string             `json:"matrix:image:blurhash,omitempty"`
+}
+
+func (blp *BeeperLinkPreview) ToStable() *BundledLinkPreview {
+	return &BundledLinkPreview{
+		LinkPreview:     blp.LinkPreview,
+		MatchedURL:      blp.MatchedURL,
+		ImageEncryption: blp.ImageEncryption,
+		ImageBlurhash:   blp.ImageBlurhash,
+	}
+}
+
+type BundledLinkPreview struct {
+	LinkPreview
+
+	MatchedURL      string             `json:"matrix:matched_url,omitempty"`
+	ImageEncryption *EncryptedFileInfo `json:"matrix:image:encryption,omitzero"`
+	ImageBlurhash   string             `json:"matrix:image:blurhash,omitempty"`
+}
+
+func (blp *BundledLinkPreview) ToUnstable() *BeeperLinkPreview {
+	return &BeeperLinkPreview{
+		LinkPreview:     blp.LinkPreview,
+		MatchedURL:      blp.MatchedURL,
+		ImageEncryption: blp.ImageEncryption,
+		ImageBlurhash:   blp.ImageBlurhash,
+	}
 }
 
 type BeeperProfileExtra struct {
@@ -156,16 +228,18 @@ type BeeperProfileExtra struct {
 	Identifiers  []string `json:"com.beeper.bridge.identifiers,omitempty"`
 	Service      string   `json:"com.beeper.bridge.service,omitempty"`
 	Network      string   `json:"com.beeper.bridge.network,omitempty"`
-	IsBridgeBot  bool     `json:"com.beeper.bridge.is_bridge_bot,omitempty"`
-	IsNetworkBot bool     `json:"com.beeper.bridge.is_network_bot,omitempty"`
+	IsBridgeBot  bool     `json:"com.beeper.bridge.is_bridge_bot,omitzero"`
+	IsNetworkBot bool     `json:"com.beeper.bridge.is_network_bot,omitzero"`
 }
 
 type BeeperPerMessageProfile struct {
 	ID          string               `json:"id"`
 	Displayname string               `json:"displayname,omitempty"`
-	AvatarURL   *id.ContentURIString `json:"avatar_url,omitempty"`
-	AvatarFile  *EncryptedFileInfo   `json:"avatar_file,omitempty"`
-	HasFallback bool                 `json:"has_fallback,omitempty"`
+	AvatarURL   *id.ContentURIString `json:"avatar_url,omitzero"`
+	AvatarFile  *EncryptedFileInfo   `json:"avatar_file,omitzero"`
+	HasFallback bool                 `json:"has_fallback,omitzero"`
+
+	Unknown jsontext.Value `json:",embed,unknown"`
 }
 
 type BeeperActionMessageType string
@@ -200,7 +274,7 @@ func (content *MessageEventContent) AddPerMessageProfileFallback() {
 	)
 }
 
-var HTMLProfileFallbackRegex = regexp.MustCompile(`<strong\s+data-mx-profile-fallback\s*>([^<]+): </strong\s*>`)
+var HTMLProfileFallbackRegex = regexp.MustCompile(`<strong\s+data-mx-profile-fallback(?:="")?\s*>([^<]+): </strong\s*>`)
 
 func (content *MessageEventContent) RemovePerMessageProfileFallback() {
 	if content.NewContent != nil && content.NewContent != content {
@@ -220,9 +294,9 @@ type BeeperStreamInfo struct {
 	UserID             id.UserID                   `json:"user_id"`
 	DeviceID           id.DeviceID                 `json:"device_id,omitempty"`
 	Type               string                      `json:"type"`
-	ExpiryMS           int64                       `json:"expiry_ms,omitempty"`
-	MaxBufferedUpdates int                         `json:"max_buffered_updates,omitempty"`
-	Encryption         *BeeperStreamEncryptionInfo `json:"encryption,omitempty"`
+	ExpiryMS           int64                       `json:"expiry_ms,omitzero"`
+	MaxBufferedUpdates int                         `json:"max_buffered_updates,omitzero"`
+	Encryption         *BeeperStreamEncryptionInfo `json:"encryption,omitzero"`
 }
 
 func (info *BeeperStreamInfo) Clone() *BeeperStreamInfo {
@@ -310,19 +384,20 @@ func (b *BeeperEncodedOrder) IsZero() bool {
 	return b == nil || (b.order == 0 && b.suborder == 0)
 }
 
-func (b *BeeperEncodedOrder) MarshalJSON() ([]byte, error) {
-	return []byte(`"` + b.String() + `"`), nil
+func (b *BeeperEncodedOrder) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return enc.WriteToken(jsontext.String(b.String()))
 }
 
-func (b *BeeperEncodedOrder) UnmarshalJSON(data []byte) error {
+func (b *BeeperEncodedOrder) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if b == nil {
 		return fmt.Errorf("BeeperEncodedOrder: receiver is nil")
 	}
-	str := string(data)
-	if len(str) < 2 {
-		return fmt.Errorf("invalid encoded order string: %s", str)
+	var str string
+	err := json.UnmarshalDecode(dec, &str)
+	if err != nil {
+		return fmt.Errorf("invalid encoded order string: %w", err)
 	}
-	decoded, err := BeeperEncodedOrderFromString(str[1 : len(str)-1])
+	decoded, err := BeeperEncodedOrderFromString(str)
 	if err != nil {
 		return err
 	}

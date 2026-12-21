@@ -9,7 +9,8 @@ package pushgateway
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,9 +20,27 @@ import (
 	"github.com/iKonoTelecomunicaciones/go/pushrules"
 )
 
+type (
+	PushFormat  = mautrix.PushFormat
+	PusherData  = mautrix.PusherData
+	PusherKind  = mautrix.PusherKind
+	PusherAppID = mautrix.PusherAppID
+	Pusher      = mautrix.Pusher
+	RespPushers = mautrix.RespPushers
+)
+
+const (
+	PushFormatDefault     = mautrix.PushFormatDefault
+	PushFormatEventIDOnly = mautrix.PushFormatEventIDOnly
+	PusherKindHTTP        = mautrix.PusherKindHTTP
+	PusherKindEmail       = mautrix.PusherKindEmail
+	PusherKindWebPush     = mautrix.PusherKindWebPush
+	PusherAppEmail        = mautrix.PusherAppEmail
+)
+
 type NotificationCounts struct {
-	MissedCalls int `json:"missed_calls,omitempty"`
-	Unread      int `json:"unread,omitempty"`
+	MissedCalls int `json:"missed_calls,omitzero"`
+	Unread      int `json:"unread,omitzero"`
 
 	BeeperServerType string `json:"com.beeper.server_type,omitempty"`
 	BeeperAsOfToken  string `json:"com.beeper.as_of_token,omitempty"`
@@ -34,68 +53,10 @@ const (
 	PushPriorityLow  PushPriority = "low"
 )
 
-type PushFormat string
-
-const (
-	PushFormatDefault     PushFormat = ""
-	PushFormatEventIDOnly PushFormat = "event_id_only"
-)
-
-type PusherData map[string]any
-
-func (pd PusherData) Format() PushFormat {
-	val, _ := pd["format"].(string)
-	return PushFormat(val)
-}
-
-func (pd PusherData) URL() string {
-	val, _ := pd["url"].(string)
-	return val
-}
-
-// ConvertToNotificationData returns a copy of the map with the url and format fields removed.
-func (pd PusherData) ConvertToNotificationData() PusherData {
-	pdCopy := make(PusherData, len(pd)-2)
-	for key, value := range pd {
-		if key != "format" && key != "url" {
-			pdCopy[key] = value
-		}
-	}
-	return pdCopy
-}
-
-type PusherKind string
-
-const (
-	PusherKindHTTP  PusherKind = "http"
-	PusherKindEmail PusherKind = "email"
-)
-
-type PusherAppID string
-
-const (
-	PusherAppEmail PusherAppID = "m.email"
-)
-
-type Pusher struct {
-	AppDisplayName    string      `json:"app_display_name"`
-	AppID             PusherAppID `json:"app_id"`
-	Data              PusherData  `json:"data"`
-	DeviceDisplayName string      `json:"device_display_name"`
-	Kind              *PusherKind `json:"kind"`
-	Language          string      `json:"lang"`
-	ProfileTag        string      `json:"profile_tag,omitempty"`
-	PushKey           string      `json:"pushkey"`
-}
-
-type RespPushers struct {
-	Pushers []Pusher `json:"pushers"`
-}
-
 type BaseDevice struct {
 	AppID     PusherAppID `json:"app_id"`
 	PushKey   string      `json:"pushkey"`
-	PushKeyTS int64       `json:"pushkey_ts,omitempty"`
+	PushKeyTS int64       `json:"pushkey_ts,omitzero"`
 	Data      PusherData  `json:"data,omitempty"`
 }
 
@@ -112,20 +73,20 @@ type Device struct {
 type PushNotification struct {
 	Devices []Device `json:"devices"`
 
-	Counts *NotificationCounts `json:"counts,omitempty"`
+	Counts *NotificationCounts `json:"counts,omitzero"`
 
-	EventID           id.EventID      `json:"event_id,omitempty"`
-	Priority          PushPriority    `json:"prio,omitempty"`
-	RoomAlias         id.RoomAlias    `json:"room_alias,omitempty"`
-	RoomID            id.RoomID       `json:"room_id,omitempty"`
-	RoomName          string          `json:"room_name,omitempty"`
-	Sender            id.UserID       `json:"sender,omitempty"`
-	SenderDisplayName string          `json:"sender_display_name,omitempty"`
-	Type              string          `json:"type,omitempty"`
-	Content           json.RawMessage `json:"content,omitempty"`
-	UserIsTarget      bool            `json:"user_is_target,omitempty"`
+	EventID           id.EventID     `json:"event_id,omitempty"`
+	Priority          PushPriority   `json:"prio,omitempty"`
+	RoomAlias         id.RoomAlias   `json:"room_alias,omitempty"`
+	RoomID            id.RoomID      `json:"room_id,omitempty"`
+	RoomName          string         `json:"room_name,omitempty"`
+	Sender            id.UserID      `json:"sender,omitempty"`
+	SenderDisplayName string         `json:"sender_display_name,omitempty"`
+	Type              string         `json:"type,omitempty"`
+	Content           jsontext.Value `json:"content,omitempty"`
+	UserIsTarget      bool           `json:"user_is_target,omitzero"`
 
-	BeeperTTL                 *int      `json:"com.beeper.ttl,omitempty"`
+	BeeperTTL                 *int      `json:"com.beeper.ttl,omitzero"`
 	BeeperUserID              id.UserID `json:"com.beeper.user_id,omitempty"`
 	BeeperLastFullyReadRoomID id.RoomID `json:"com.beeper.last_fully_read_room_id,omitempty"`
 }

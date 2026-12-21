@@ -1,3 +1,343 @@
+## v0.34.0 (2026-12-16)
+
+* **Breaking change *(all)*** Switched to encoding/json/v2.
+  * Compiling with Go 1.26 now requires `GOEXPERIMENT=jsonv2`. Go 1.27+ will
+    build out of the box.
+* **Breaking change *(bridgev2)*** Changed login flows and steps to use
+  localizable strings.
+* **Breaking change *(client)*** Changed `Capabilities()` return value to be
+  wrapped like the actual JSON object is.
+* *(crypto)* Switched to goolm by default.
+  * This should not affect anything in practice, but switching back to libolm
+    is temporarily possible using the `libolm` build tag. The tag will likely
+    be removed within a few releases.
+* *(crypto)* Removed support for non-standard `bits` values on recovery
+  passphrases, as per [MSC4588].
+* *(crypto)* Removed lost indices from Megolm ratchet tracking, as it doesn't
+  have any value in practice.
+* *(client)* Added support for requesting persistent URL preview media as per
+  [MSC4586] (thanks to [@timedoutuk] in [#768]).
+* *(client)* Added option to use custom unmarshaling for `/sync` responses.
+* *(event)* Added support for [MSC4553] forwarded messages.
+* *(event)* Added support for stable `m.url_previews` from [MSC4095].
+* *(event)* Added support for custom fields in link preview objects.
+* *(format)* Added support for order attribute on list items when converting
+  HTML to markdown.
+* *(errors)* Added `LoginErrorKind` for classifying different kinds of bridgev2
+  login provisioning API errors at a higher level than individual error codes.
+* *(bridgev2)* Added automatic message cutting to avoid failing to bridge very
+  long messages.
+* *(bridgev2)* Added `PostHandlerWithResult` that allows event post-handlers to
+  see and modify the handling result.
+* *(bridgev2)* Added config option to disable mute bridging entirely.
+* *(bridgev2)* Added placeholder and autofill domain to user input fields.
+* *(bridgev2)* Added `redirect_url` cookie field type to capture redirects to
+  custom protocol URIs and other such things.
+* *(bridgev2)* Added `init_js` to cookie login steps as an alternative for
+  `extract_js` that's executed before the page loads.
+* *(bridgev2)* Added user agent hints to cookie login steps to suggest a type
+  of user agent without hardcoding a particular one.
+* *(bridgev2)* Added network connector capability to specify that all message
+  parts should be treated as removed if any one is removed on the Matrix side.
+* *(bridgev2)* Added validation of edit senders for relayed messages.
+* *(bridgev2)* Added support for including poll votes in backfill, similar to
+  the existing reactions list.
+* *(bridgev2)* Added shared proxy config that all bridges can use.
+  * Actually using the config still depends on the bridge. Trying to use the
+    config on unsupported bridges will fail to start.
+* *(bridgev2)* Added support for receiving room account data changes via
+  appservice transactions.
+* *(bridgev2)* Added `/v4` version of all login APIs to support localizable
+  messages.
+* *(bridgev2/matrix)* Added capability negotiation for login provisioning API.
+  * This is currently used for client HTTP and webauthn support.
+* *(bridgev2/matrix)* Added provisioning API for calling the viewing chat API
+  of the network connector.
+* *(bridgev2/matrix)* Added provisioning API for completing arbitrary challenges
+  from the remote network. Challenges are represented as login flows, but act on
+  an existing login instead of making a new one.
+* *(bridgev2/matrix)* Changed provisioning API to keep completed logins, so
+  clients that lost the initial complete response can get it by retrying.
+* *(bridgev2)* Changed message disappearing loop to ignore `M_NOT_FOUND` and
+  `M_FORBIDDEN` errors when redacting messages.
+* *(bridgev2)* Changed mute and room tag sync to only update Matrix when the
+  remote state actually changes. This means that changing the state on Matrix
+  won't be overridden unless the remote network actually changes it.
+* *(bridgev2)* Changed event queue to not mark users in portal on events that
+  may not actually mean the user is in the remote chat.
+* *(bridgev2)* Changed backfill queue to query the database less often when no
+  new tasks are found.
+* *(bridgev2)* Changed portal event queues to be started lazily to reduce the
+  number of goroutines that are permanently running.
+* *(bridgev2)* Changed backfill to mass insert messages after sending to Matrix.
+* *(bridgev2)* Switched bridge states to be sent with the appservice HTTP client.
+  In practice, this just means that when using an unix socket as the homeserver
+  address, `status_endpoint` will go to that socket, ignoring the configured URL.
+* *(bridgev2)* Reduced unnecessary logging in various places.
+* *(crypto)* Changed device list processing to reject changes to device identity
+  keys, as key rotation is never done in practice.
+* *(crypto)* Changed megolm decryption to refuse `m.room.redaction` events to
+  ensure encrypted redactions can't accidentally be treated as legitimate ones.
+* *(crypto)* Changed verification helper to ignore duplicate verification
+  requests.
+* *(event)* Optimized serialization of `Content` objects with both a parsed
+  struct and a raw map.
+* *(client)* Changed RequestRetryTrigger to not count towards the maximum number
+  of HTTP retries.
+* *(client)* Updated user-interactive auth struct to include the newer
+  `identifier` field in addition to the original `user`
+  (thanks to [@Henry-Hiles] in [#817]).
+* *(format)* Fixed spoilers not working correctly when wrapped in some other
+  formatting (thanks to [@Henry-Hiles] in [#772]).
+* *(pushrules)* Fixed marshaling conditions with an empty `pattern` string.
+* *(federation)* Fixed .well-known fetches not specifying user agent.
+* *(federation)* Fixed media download request errors not being returned properly.
+* *(bridgev2)* Fixed adding portal to new space after being removed from a
+  previous parent space.
+* *(bridgev2)* Fixed parent portal deletion getting stuck if some child portals
+  had the parent set, but no room created.
+* *(bridgev2)* Fixed fake MXIDs reaching reply and reaction events on Matrix in
+  some cases.
+* *(bridgev2)* Fixed race condition where a portal might not get deleted if it
+  gets created while the login is being deleted.
+* *(bridgev2)* Fixed potential races where message statuses could be sent in the
+  wrong order if a message is marked delivered immediately after being bridged.
+
+[MSC4095]: https://github.com/matrix-org/matrix-spec-proposals/pull/4095
+[MSC4553]: https://github.com/matrix-org/matrix-spec-proposals/pull/4553
+[MSC4586]: https://github.com/matrix-org/matrix-spec-proposals/pull/4586
+[MSC4588]: https://github.com/matrix-org/matrix-spec-proposals/pull/4588
+[#768]: https://github.com/mautrix/go/pull/768
+[#772]: https://github.com/mautrix/go/pull/772
+[#817]: https://github.com/mautrix/go/pull/817
+
+## v0.33.0 (2026-11-16)
+
+* *(bridgev2)* Removed `BotIntent()` from Matrix interface as it should never
+  be used outside of bridgev2's `Init` function.
+* *(crypto/olm)* Removed unused `Version` function.
+* *(federation)* Removed server name parameter from Query methods where the
+  entity being queried already includes a server name (thanks to [@timedoutuk]
+  in [#659]).
+* *(client)* Marked the unused `Room` struct as deprecated.
+* *(federation)* Added outgoing request logging.
+* *(federation)* Added dedicated error when trying to make requests to invalid
+  server names.
+* *(client)* Added option to override HTTP client used for media uploads.
+* *(client)* Added SaveNewToken call after exchanging an auth token or device
+  code while already logged in. This allows implementing step-up auth.
+* *(client)* Added support for filter parameter in `PublicRooms`.
+* *(client)* Added wrapper methods for publishing and unpublishing rooms in the
+  room directory.
+* *(client)* Added internals method to access unexported methods of `Client`.
+* *(client)* Added wrapper for room upgrade endpoint
+  (thanks to [@Henry-Hiles] in [#673]).
+* *(client)* Added wrapper for thread list endpoint
+  (thanks to [@Henry-Hiles] in [#677]).
+* *(event)* Added support for custom top-level event fields when using jsonv2.
+* *(crypto)* Added automatic clearing of in-memory cross-signing private key
+  caches when the public keys on the server change.
+* *(crypto)* Added support for attachments encrypted with FLOE as per [MSC4571].
+* *(mediaproxy)* Added support for encrypting proxied media.
+* *(bridgev2)* Added support for encrypting direct media with FLOE.
+* *(bridgev2)* Added support for automatically repeating outgoing typing
+  notifications on networks that have a short timeout.
+* *(bridgev2)* Added automatic Disconnect call after LogoutRemote, as some
+  network connectors forgot to do it internally.
+* *(bridgev2)* Added support for bridging thread-scoped read receipts.
+* *(bridgev2)* Added support for marking forward backfills as partially read.
+* *(bridgev2)* Added provisioning API based interface for fetching poll results
+  on networks where bridging them as events is not practical.
+* *(bridgev2)* Added interface to update global profile on the remote network.
+* *(bridgev2)* Added interface for unregistering push notifications on the
+  remote network.
+* *(bridgev2)* Added flag to bridge states to exclude them from unknown error
+  auto-reconnection.
+* *(bridgev2)* Added room membership check before trying to bridge typing
+  notifications to Matrix.
+* *(bridgev2)* Added interface to let network connectors resync room info when
+  a send fails due to permission issues.
+* *(bridgev2/matrix)* Added option to limit maximum number of parallel
+  connections to the homeserver.
+* *(bridgev2/matrix)* Added option to serve existing direct media while
+  disabling generation of new direct media MXCs.
+* *(bridgev2/matrix)* Added global Matrix media download size limits.
+* *(bridgev2/provisioning)* Added support for gzipping the body in client HTTP
+  response requests.
+* *(bridgev2/provisioning)* Added websocket support for client HTTP in login.
+* *(crypto)* Changed megolm sessions to be keyed by room ID to avoid cross-room
+  session confusion.
+* *(bridgev2)* Optimized memory usage of in-memory ghost caches.
+* *(bridgev2/provisioning)* Changed list contacts endpoint to not create portal
+  rows.
+* *(bridgev2/provisioning)* Changed all start chat methods to return early if
+  the user isn't logged in.
+* *(bridgev2/matrix)* Changed event handling to drop profile change events by
+  default, as network connectors generally can't bridge them anyway.
+* *(bridgev2)* Changed bridge state sending to not deduplicate after an unknown
+  error reconnect, as otherwise it won't try to reconnect again.
+* *(bridgev2)* Changed "delete for me" handling to use the bridge bot instead
+  of the original sender for the redaction.
+* *(bridgev2)* Changed Matrix edit handling to increment the saved edit count
+  if the network connector didn't change it.
+* *(bridgev2)* Disabled implicit read receipts for member events.
+* *(bridgev2)* Improved split portal migration.
+* *(bridgev2)* Fixed outgoing message transaction IDs not being saved.
+* *(bridgev2)* Fixed potential panic if an event is queued in parallel with
+  a portal being deleted.
+* *(bridgev2)* Fixed potential panic if a media upload races with fetching the
+  upload size limit.
+* *(bridgev2)* Fixed message saving failing for double puppeted messages with
+  no sender user ID.
+* *(bridgev2)* Fixed handling parallel portal re-ID calls.
+* *(bridgev2)* Fixed potential deadlock when deleting logins that have event
+  handlers in-flight.
+* *(bridgev2)* Fixed member sync trying to send knocks with the bridge bot.
+* *(bridgev2)* Fixed backfill potentially dropping messages if the last bridged
+  message had the same timestamp as the first message in the batch.
+* *(crypto)* Fixed panic when receiving unexpected QR verification event before
+  the QR verification preparation is completed.
+* *(crypto)* Fixed megolm session trust state not matching source device key if
+  another copy of the same session is received.
+* *(crypto/goolm)* Fixed minor libolm parity issues.
+* *(crypto/sqlstore)* Fixed ratchet safety data not being read from the database
+  properly.
+* *(federation)* Fixed server name resolution not respecting `Cache-Control` on
+  the `.well-known` response properly.
+* *(federation)* Fixed panic when trying to verify a signing key response with
+  no keys.
+* *(federation)* Fixed `GetKeysWithCache` masking errors returned by the fetch
+  request.
+* *(federation)* Fixed `GetKeysWithCache` not checking that the returned server
+  name matches the queried one.
+
+[MSC4571]: https://github.com/matrix-org/matrix-spec-proposals/pull/4571
+[#659]: https://github.com/mautrix/go/pull/659
+[#673]: https://github.com/mautrix/go/pull/673
+[#677]: https://github.com/mautrix/go/pull/677
+[@Henry-Hiles]: https://github.com/Henry-Hiles
+
+## v0.32.0 (2026-10-16)
+
+* **Breaking change *(bridgev2)*** Added portal parameter to the
+  `GetChatInfoChange` method.
+* *(bridgev2)* Removed deprecated SimpleRemoteEvent type.
+* *(event)* Removed unstable MSC4284 types, as policy servers have been
+  stabilized.
+* *(event)* Removed unused Beeper gallery types.
+* *(bridgev2)* Added support for disappearing message timers based on when the
+  recipient reads the message.
+* *(bridgev2)* Added fingerprint ID option for client HTTP requests.
+* *(bridgev2)* Added `optional` flag to login user input fields.
+* *(bridgev2)* Added body size limit for incoming provisioning API requests.
+* *(bridgev2)* Added interface for media that can only be viewed for a certain
+  amount of time and/or certain number of times.
+* *(bridgev2)* Added interface for blocking/unblocking users on the remote
+  network.
+* *(bridgev2)* Added alternate pre-handle methods for events that allow
+  cancelling the event.
+* *(appservice)* Added support for h2c in the HTTP server.
+* *(appservice)* Added support for global middleware in the HTTP server.
+* *(client)* Added wrappers for MatrixRTC livekit token endpoints.
+* *(client)* Added wrapper for report user endpoint.
+* *(client)* Added support for reading the full own invite/knock event in sync
+  added by [MSC4319].
+* *(event)* Added [MSC4274] gallery types.
+* *(federation)* Added cap for key fetch backoff.
+* *(federation)* Added context parameters for cache to allow persistent caches.
+* *(federation)* Added validation when getting OpenID user info so that callers
+  don't need to remember to do it separately.
+* *(crypto)* Added backoff for fetching device lists that fail repeatedly.
+* *(crypto)* Added option to schedule Olm session unwedging manually instead of
+  having it happen automatically in a goroutine.
+* *(crypto)* Changed Megolm session sharing to reuse the previous attempt if
+  sharing fails.
+* *(event)* Updated unsigned relations struct to match reality.
+* *(event)* Updated edit fallback to always be cut to a few dozen bytes.
+* *(client)* Changed displayname and avatar updates getters to ignore
+  `M_NOT_FOUND` errors, as the spec allows returning that instead of an empty
+  object.
+* *(format)* Changed short emphasis extension to have higher priority to allow
+  combining it with the standard emphasis syntax.
+* *(mediaproxy)* Changed network errors to return 502 instead of 404.
+* *(bridgev2)* Changed login provisioning API to allow returning initial cookies
+  to use when opening a webview.
+* *(bridgev2)* Changed reaction sync to keep existing database entries if
+  removing a reaction fails.
+* *(bridgev2)* Fixed old client not being disconnected when an existing login
+  is recreated.
+* *(bridgev2)* Fixed avatar and topic set flags being flipped on save.
+* *(bridgev2)* Fixed fake message MXID generation not being sufficiently unique.
+* *(bridgev2)* Fixed various panics and missing recovers.
+* *(bridgev2)* Fixed bridge state loop not stopping on bridge stop.
+* *(bridgev2)* Fixed deadlock when overwriting existing portal.
+* *(bridgev2)* Fixed `bridgev2.RespError` not being castable to
+  `mautrix.RespError` using `errors.As`.
+* *(bridgev2)* Fixed split portal migration leaving behind incorrect
+  `user_portal` rows.
+* *(client)* Fixed method used for get pushers endpoint.
+* *(client)* Fixed OAuth token expiry times only being counted in monotonic
+  time, which would stop when the system is suspended.
+* *(client)* Fixed expired OAuth token not attempting refresh when making request.
+* *(crypto)* Fixed JSON encoding using HTML escapes unnecessarily, which lead
+  to events being bigger than necessary, especially if they had formatting.
+* *(federation)* Fixed incorrect request path on SendInvite.
+* *(federation/pdu)* Fixed top-level `redacts` being incorrectly protected from
+  redaction.
+
+[MSC4274]: https://github.com/matrix-org/matrix-spec-proposals/pull/4274
+[MSC4319]: https://github.com/matrix-org/matrix-spec-proposals/pull/4319
+
+## v0.31.0 (2026-09-16)
+
+* Bumped minimum Go version to 1.26.
+* *(client)* Added support for creating pushers (including [MSC4174] web push).
+* *(client)* Added support for [MSC4491]: invite reasons in room creation
+  (thanks to [@timedoutuk] in [#515]).
+* *(event)* Added helper for getting poll question text.
+* *(event)* Added support for parsing custom fields in per-message profiles.
+* *(bridgev2)* Added mechanism for unresolved media messages that can be
+  resolved using a provisioning API call.
+* *(bridgev2)* Added mechanism for canceling a single login step to go back
+  and choose another option. This can be used for things like 2FA flows that
+  the user can choose.
+* *(bridgev2)* Added min/max length hints to login input fields.
+* *(bridgev2)* Added config option to wait a few seconds for the login to be
+  connected before failing when handling messages from Matrix.
+* *(bridgev2)* Added disappearing message mode that starts after the recipient
+  reads the message.
+* *(bridgev2)* Added support for remaining pprof endpoints when debug endpoints
+  are enabled.
+* *(bridgev2)* Added custom error interface to let downstream libraries define
+  human-readable error messages for message send failures without having to wrap
+  errors in the message status struct.
+* *(bridgev2)* Added hacky ghost profile reconciliation to handle cases where
+  the profile on the homeserver doesn't match the profile in the bridge DB.
+* *(bridgev2)* Improved various error responses in the provisioning API backfill
+  endpoint.
+* *(crypto)* Added support for [MSC4385]: pushing secrets to other devices.
+  * Note that the support won't do anything with received secrets unless a
+    secret push callback is set.
+* *(crypto)* Fixed OTK corruption when running with jsonv2 enabled.
+* *(crypto)* Added `RepairOneTimeKeys` for clearing all one-time keys on the
+  server and uploading new ones.
+* *(crypto)* Fixed receiving Megolm sessions after initially storing a withheld
+  code for the session ID.
+* *(crypto)* Fixed Megolm session requests not being accepted if the original
+  share failed due to an Olm session establishment failure.
+* *(crypto)* Fixed devices being marked as deleted if validation fails for a
+  device that was previously successfully validated.
+* *(bridgev2)* Fixed DM room avatars not being cleared in some cases after
+  ghost avatar is cleared when using `direct_chat_portal_meta`.
+* *(federation/pdu)* Fixed MSC4354 sticky events not being signed correctly.
+* *(event)* Fixed per-message profile fallback regex not handling `=""` as the
+  attribute value correctly.
+
+[MSC4491]: https://github.com/matrix-org/matrix-spec-proposals/pull/4491
+[MSC4385]: https://github.com/matrix-org/matrix-spec-proposals/pull/4385
+[MSC4174]: https://github.com/matrix-org/matrix-spec-proposals/pull/4174
+[#515]: https://github.com/mautrix/go/pull/515
+
 ## v0.30.0 (2026-08-16)
 
 * *(crypto)* Added support for room history sharing.

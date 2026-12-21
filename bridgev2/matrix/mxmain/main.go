@@ -10,7 +10,7 @@ package mxmain
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -112,6 +112,14 @@ type VersionJSONOutput struct {
 	}
 }
 
+type BridgeStateVersion struct {
+	Name           string `json:"name"`
+	Commit         string `json:"commit"`
+	BuildTime      string `json:"build_time"`
+	GoVersion      string `json:"go_version"`
+	MautrixVersion string `json:"mautrix_version"`
+}
+
 // Run runs the bridge and waits for SIGTERM before stopping.
 func (br *BridgeMain) Run() {
 	br.PreInit()
@@ -153,7 +161,8 @@ func (br *BridgeMain) PreInit() {
 		}
 		output.Mautrix.Commit = mautrix.Commit
 		output.Mautrix.Version = mautrix.Version
-		_ = json.NewEncoder(os.Stdout).Encode(output)
+		_ = json.MarshalWrite(os.Stdout, output)
+		_, _ = os.Stdout.WriteString("\n")
 		os.Exit(0)
 	} else if *writeExampleConfig {
 		if *configPath != "-" && *configPath != "/dev/stdout" && *configPath != "/dev/stderr" {
@@ -238,6 +247,13 @@ func (br *BridgeMain) Init() {
 	br.Matrix = matrix.NewConnector(br.Config)
 	br.Matrix.OnWebsocketReplaced = func() {
 		br.TriggerStop(0)
+	}
+	br.Matrix.BridgeStateVersion = &BridgeStateVersion{
+		Name:           br.Name,
+		Commit:         br.ver.Commit,
+		BuildTime:      br.ver.BuildTime.Format(time.RFC3339),
+		GoVersion:      runtime.Version(),
+		MautrixVersion: mautrix.VersionWithCommit,
 	}
 	br.Matrix.IgnoreUnsupportedServer = *ignoreUnsupportedServer
 	br.Bridge = bridgev2.NewBridge("", br.DB, *br.Log, &br.Config.Bridge, br.Matrix, br.Connector, commands.NewProcessor)
@@ -334,7 +350,11 @@ func (br *BridgeMain) getConfigUpgrader() (configupgrade.BaseUpgrader, any) {
 		networkUpgrader = configupgrade.NoopUpgrader
 	}
 	networkUpgraderProxied := &configupgrade.ProxyUpgrader{Target: networkUpgrader, Prefix: []string{"network"}}
-	upgrader := configupgrade.MergeUpgraders(baseConfig, networkUpgraderProxied, bridgeconfig.Upgrader)
+	upgraders := []configupgrade.Upgrader{networkUpgraderProxied, bridgeconfig.Upgrader}
+	if _, ok := br.Connector.(bridgev2.ProxyingNetwork); ok {
+		upgraders = append(upgraders, configupgrade.SimpleUpgrader(bridgeconfig.MigrateNetworkProxyConfig))
+	}
+	upgrader := configupgrade.MergeUpgraders(baseConfig, upgraders...)
 	return upgrader, networkData
 }
 
@@ -363,7 +383,6 @@ func (br *BridgeMain) LoadConfig() {
 			os.Exit(10)
 		}
 	}
-	cfg.Bridge.Backfill = cfg.Backfill
 	if cfg.EnvConfigPrefix != "" {
 		err = UpdateConfigFromEnv(&cfg, networkData, cfg.EnvConfigPrefix)
 		if err != nil {
@@ -371,6 +390,8 @@ func (br *BridgeMain) LoadConfig() {
 			os.Exit(10)
 		}
 	}
+	cfg.Bridge.Backfill = cfg.Backfill
+	cfg.Bridge.Proxy = cfg.Proxy
 	br.Config = &cfg
 }
 
@@ -379,11 +400,9 @@ func (br *BridgeMain) LoadConfig() {
 func (br *BridgeMain) Start() {
 	ctx := br.Log.WithContext(context.Background())
 	err := br.Bridge.StartConnectors(ctx)
-	var exitError matrix.ExitError
-	var dbUpgradeErr bridgev2.DBUpgradeError
-	if errors.As(err, &exitError) {
+	if exitError, ok := errors.AsType[matrix.ExitError](err); ok {
 		exitError.Exit()
-	} else if errors.As(err, &dbUpgradeErr) {
+	} else if dbUpgradeErr, ok := errors.AsType[bridgev2.DBUpgradeError](err); ok {
 		br.LogDBUpgradeErrorAndExit(dbUpgradeErr.Section, dbUpgradeErr.Err, "Failed to initialize database")
 	} else if errors.Is(err, bridgev2.ErrSplitPortalMigrationFailed) {
 		os.Exit(31)

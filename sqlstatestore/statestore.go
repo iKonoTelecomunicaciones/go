@@ -10,9 +10,10 @@ import (
 	"context"
 	"database/sql"
 	"embed"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -206,12 +207,7 @@ func (store *SQLStateStore) IsMembership(ctx context.Context, roomID id.RoomID, 
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to get membership")
 		return false
 	}
-	for _, allowedMembership := range allowedMemberships {
-		if allowedMembership == membership {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(allowedMemberships, membership)
 }
 
 func (store *SQLStateStore) SetMembership(ctx context.Context, roomID id.RoomID, userID id.UserID, membership event.Membership) error {
@@ -271,7 +267,7 @@ func (store *SQLStateStore) IsConfusableName(ctx context.Context, roomID id.Room
 		return nil, nil
 	}
 	skeleton := confusable.SkeletonHash(name)
-	rows, err := store.Query(ctx, "SELECT user_id FROM mx_user_profile WHERE room_id=$1 AND name_skeleton=$2 AND user_id<>$3", roomID, skeleton[:], currentUser)
+	rows, err := store.Query(ctx, "SELECT user_id FROM mx_user_profile WHERE room_id=$1 AND name_skeleton=$2 AND user_id<>$3 AND membership='join'", roomID, skeleton[:], currentUser)
 	return dbutil.NewRowIterWithError(rows, dbutil.ScanSingleColumn[id.UserID], err).AsList()
 }
 

@@ -40,7 +40,7 @@ type ReqSharedSecretRegister struct {
 	Admin bool `json:"admin"`
 	// Disable generating a new device along with the registration.
 	// If true, the access_token and device_id fields in the response will be empty.
-	InhibitLogin bool `json:"inhibit_login,omitempty"`
+	InhibitLogin bool `json:"inhibit_login,omitzero"`
 
 	// A single-use nonce from GetRegisterNonce. This is automatically filled by Client.SharedSecretRegister if left empty.
 	Nonce string `json:"nonce"`
@@ -93,7 +93,13 @@ func (cli *Client) SharedSecretRegister(ctx context.Context, sharedSecret string
 	}
 	req.SHA1Checksum = req.Sign(sharedSecret)
 	var resp mautrix.RespRegister
-	_, err = cli.Client.MakeRequest(ctx, http.MethodPost, cli.BuildAdminURL("v1", "register"), &req, &resp)
+	_, err = cli.Client.MakeFullRequest(ctx, mautrix.FullRequest{
+		Method:           http.MethodPost,
+		URL:              cli.BuildAdminURL("v1", "register"),
+		RequestJSON:      &req,
+		ResponseJSON:     &resp,
+		SensitiveContent: true,
+	})
 	if err != nil {
 		return nil, err
 	}

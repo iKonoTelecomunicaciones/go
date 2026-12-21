@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exerrors"
 
 	"github.com/iKonoTelecomunicaciones/go/bridgev2"
 	"github.com/iKonoTelecomunicaciones/go/bridgev2/status"
@@ -46,9 +47,10 @@ func NewProcessor(bridge *bridgev2.Bridge) bridgev2.CommandProcessor {
 		CommandLogin, CommandRelogin, CommandListLogins, CommandLogout, CommandSetPreferredLogin,
 		CommandSetRelay, CommandUnsetRelay,
 		CommandResolveIdentifier, CommandStartChat, CommandCreateGroup, CommandSearch, CommandCreatePortal,
-		CommandID, CommandUnbridge, CommandBridge, CommandSyncChat, CommandMute, CommandDeleteChat, CommandFilter,
+		CommandID, CommandUnbridge, CommandBridge, CommandSyncChat, CommandMute,
+		CommandDeleteChat, CommandBlockUser, CommandFilter,
 		CommandSudo, CommandDoIn,
-		CommandImportImagePack,
+		CommandImportImagePack, CommandSetProfile,
 	)
 	return proc
 }
@@ -86,14 +88,9 @@ func (proc *Processor) Handle(ctx context.Context, roomID id.RoomID, eventID id.
 		}
 		err := recover()
 		if err != nil {
-			logEvt := log.Error().
-				Bytes(zerolog.ErrorStackFieldName, debug.Stack())
-			if realErr, ok := err.(error); ok {
-				logEvt = logEvt.Err(realErr)
-			} else {
-				logEvt = logEvt.Any(zerolog.ErrorFieldName, err)
-			}
-			logEvt.Msg("Panic in Matrix command handler")
+			log.Err(exerrors.RecoverToError(err)).
+				Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
+				Msg("Panic in Matrix command handler")
 			ms.Status = event.MessageStatusFail
 			ms.IsCertain = true
 			if realErr, ok := err.(error); ok {

@@ -7,7 +7,8 @@
 package event
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 
 	"go.mau.fi/util/jsonbytes"
@@ -21,9 +22,9 @@ type EncryptionEventContent struct {
 	// The encryption algorithm to be used to encrypt messages sent in this room. Must be 'm.megolm.v1.aes-sha2'.
 	Algorithm id.Algorithm `json:"algorithm"`
 	// How long the session should be used before changing it. 604800000 (a week) is the recommended default.
-	RotationPeriodMillis int64 `json:"rotation_period_ms,omitempty"`
+	RotationPeriodMillis int64 `json:"rotation_period_ms,omitzero"`
 	// How many messages should be sent before changing the session. 100 is the recommended default.
-	RotationPeriodMessages int `json:"rotation_period_msgs,omitempty"`
+	RotationPeriodMessages int `json:"rotation_period_msgs,omitzero"`
 }
 
 // EncryptedEventContent represents the content of a m.room.encrypted message event.
@@ -42,15 +43,15 @@ type EncryptedEventContent struct {
 	// Only present for beeper stream events
 	IV jsonbytes.UnpaddedBytes `json:"iv,omitempty"`
 
-	Ciphertext json.RawMessage `json:"ciphertext"`
+	Ciphertext jsontext.Value `json:"ciphertext"`
 
 	MegolmCiphertext []byte `json:"-"`
 	// Only present for beeper stream events
 	BeeperStreamCiphertext jsonbytes.UnpaddedBytes `json:"-"`
 	OlmCiphertext          OlmCiphertexts          `json:"-"`
 
-	RelatesTo *RelatesTo `json:"m.relates_to,omitempty"`
-	Mentions  *Mentions  `json:"m.mentions,omitempty"`
+	RelatesTo *RelatesTo `json:"m.relates_to,omitzero"`
+	Mentions  *Mentions  `json:"m.mentions,omitzero"`
 }
 
 type OlmCiphertexts map[id.Curve25519]struct {
@@ -60,27 +61,27 @@ type OlmCiphertexts map[id.Curve25519]struct {
 
 type serializableEncryptedEventContent EncryptedEventContent
 
-func (content *EncryptedEventContent) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, (*serializableEncryptedEventContent)(content))
+func (content *EncryptedEventContent) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	err := json.UnmarshalDecode(dec, (*serializableEncryptedEventContent)(content))
 	if err != nil {
 		return err
 	}
 	switch content.Algorithm {
 	case id.AlgorithmOlmV1:
 		content.OlmCiphertext = make(OlmCiphertexts)
-		return json.Unmarshal(content.Ciphertext, &content.OlmCiphertext)
+		return json.Unmarshal(content.Ciphertext, &content.OlmCiphertext, dec.Options())
 	case id.AlgorithmMegolmV1:
 		if len(content.Ciphertext) == 0 || content.Ciphertext[0] != '"' || content.Ciphertext[len(content.Ciphertext)-1] != '"' {
 			return fmt.Errorf("ciphertext %w", id.ErrInputNotJSONString)
 		}
 		content.MegolmCiphertext = content.Ciphertext[1 : len(content.Ciphertext)-1]
 	case id.AlgorithmBeeperStreamV1:
-		return json.Unmarshal(content.Ciphertext, &content.BeeperStreamCiphertext)
+		return json.Unmarshal(content.Ciphertext, &content.BeeperStreamCiphertext, dec.Options())
 	}
 	return nil
 }
 
-func (content *EncryptedEventContent) MarshalJSON() ([]byte, error) {
+func (content *EncryptedEventContent) MarshalJSONTo(enc *jsontext.Encoder) error {
 	var err error
 	switch content.Algorithm {
 	case id.AlgorithmOlmV1:
@@ -94,9 +95,9 @@ func (content *EncryptedEventContent) MarshalJSON() ([]byte, error) {
 		content.Ciphertext, err = json.Marshal(content.BeeperStreamCiphertext)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return json.Marshal((*serializableEncryptedEventContent)(content))
+	return json.MarshalEncode(enc, (*serializableEncryptedEventContent)(content))
 }
 
 // RoomKeyEventContent represents the content of a m.room_key to_device event.
@@ -106,11 +107,11 @@ type RoomKeyEventContent struct {
 	RoomID        id.RoomID    `json:"room_id"`
 	SessionID     id.SessionID `json:"session_id"`
 	SessionKey    string       `json:"session_key"`
-	SharedHistory *bool        `json:"shared_history,omitempty"`
+	SharedHistory *bool        `json:"shared_history,omitzero"`
 
-	MaxAge      int64 `json:"com.beeper.max_age_ms,omitempty"`
-	MaxMessages int   `json:"com.beeper.max_messages,omitempty"`
-	IsScheduled bool  `json:"com.beeper.is_scheduled,omitempty"`
+	MaxAge      int64 `json:"com.beeper.max_age_ms,omitzero"`
+	MaxMessages int   `json:"com.beeper.max_messages,omitzero"`
+	IsScheduled bool  `json:"com.beeper.is_scheduled,omitzero"`
 }
 
 // ForwardedRoomKeyEventContent represents the content of a m.forwarded_room_key to_device event.
@@ -212,6 +213,11 @@ type SecretRequestEventContent struct {
 type SecretSendEventContent struct {
 	RequestID string `json:"request_id"`
 	Secret    string `json:"secret"`
+}
+
+type SecretPushEventContent struct {
+	Name   id.Secret `json:"name"`
+	Secret string    `json:"secret"`
 }
 
 type DummyEventContent struct{}

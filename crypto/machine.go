@@ -22,6 +22,7 @@ import (
 
 	mautrix "github.com/iKonoTelecomunicaciones/go"
 	"github.com/iKonoTelecomunicaciones/go/crypto/olm"
+	"github.com/iKonoTelecomunicaciones/go/crypto/signatures"
 	"github.com/iKonoTelecomunicaciones/go/crypto/ssss"
 	"github.com/iKonoTelecomunicaciones/go/event"
 	"github.com/iKonoTelecomunicaciones/go/id"
@@ -68,6 +69,9 @@ type OlmMachine struct {
 	SessionReceived func(context.Context, id.RoomID, id.SessionID, uint32)
 	AllowKeyShare   func(context.Context, *id.Device, event.RequestedKeyInfo) *KeyShareRejection
 	OnRoomKeyBundle func(context.Context, *event.RoomKeyBundleEventContent)
+	// Callback for MSC4385 secret pushes from other devices of our own user. Secret pushes are ignored if unset.
+	SecretPushReceiver   func(context.Context, *DecryptedOlmEvent, *event.SecretPushEventContent)
+	NeedsUnwedgeCallback func(context.Context, id.UserID, id.SenderKey)
 
 	devicesToUnwedge     map[id.IdentityKey]bool
 	devicesToUnwedgeLock sync.Mutex
@@ -84,6 +88,8 @@ type OlmMachine struct {
 	otkUploadLock       sync.Mutex
 	lastOTKUpload       time.Time
 	receivedOTKsForSelf atomic.Bool
+	repairingOTKs       atomic.Bool
+	otkRepairStarted    atomic.Bool
 
 	CrossSigningKeys    *CrossSigningKeysCache
 	crossSigningPubkeys *CrossSigningPublicKeysCache
@@ -480,6 +486,9 @@ func (mach *OlmMachine) HandleEncryptedEvent(ctx context.Context, evt *event.Eve
 	case *event.SecretSendEventContent:
 		mach.receiveSecret(ctx, decryptedEvt, decryptedContent)
 		log.Trace().Msg("Handled secret send event")
+	case *event.SecretPushEventContent:
+		mach.receiveSecretPush(ctx, decryptedEvt, decryptedContent)
+		log.Trace().Msg("Handled secret push event")
 	default:
 		log.Debug().Msg("Unhandled encrypted to-device event")
 		return decryptedEvt
@@ -684,7 +693,7 @@ func (mach *OlmMachine) StoreGroupSession(ctx context.Context, igs *InboundGroup
 func (mach *OlmMachine) storeGroupSessionInner(ctx context.Context, igs *InboundGroupSession) error {
 	origSource := igs.KeySource
 	existing, err := mach.CryptoStore.GetGroupSession(ctx, igs.RoomID, igs.ID())
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrGroupSessionWithheld) {
 		return fmt.Errorf("failed to check for existing group session: %w", err)
 	} else if existing != nil {
 		if existing.Internal.FirstKnownIndex() <= igs.Internal.FirstKnownIndex() {
@@ -694,16 +703,12 @@ func (mach *OlmMachine) storeGroupSessionInner(ctx context.Context, igs *Inbound
 			}
 			// The existing session has an earlier index than the new one, but the new one was received directly,
 			// so save the new key source to flag the session as more trusted.
-			existing.KeySource = igs.KeySource
-			existing.ForwardingChains = igs.ForwardingChains
-			existing.SourceUser = igs.SourceUser
+			existing.ImportTrust(igs)
 			igs = existing
 		} else if existing.KeySource == id.KeySourceDirect {
 			// The new session has an earlier index than the existing one, but the existing one was received directly,
 			// so keep the existing key source to keep the session flagged as trusted.
-			igs.KeySource = existing.KeySource
-			igs.ForwardingChains = existing.ForwardingChains
-			igs.SourceUser = existing.SourceUser
+			igs.ImportTrust(existing)
 		}
 
 		// Use oldest received at time
@@ -861,6 +866,9 @@ func (mach *OlmMachine) getKeysForOlmMessage(ctx context.Context) *mautrix.Devic
 // If currentOTKCount is less than half of the limit (100 / 2 = 50), enough one-time keys will be uploaded so exactly
 // half of the limit is filled.
 func (mach *OlmMachine) ShareKeys(ctx context.Context, currentOTKCount int) error {
+	if mach.repairingOTKs.Load() {
+		return nil
+	}
 	log := mach.machOrContextLog(ctx)
 	start := time.Now()
 	mach.otkUploadLock.Lock()
@@ -876,6 +884,18 @@ func (mach *OlmMachine) ShareKeys(ctx context.Context, currentOTKCount int) erro
 			Int("server_count", resp.OneTimeKeyCounts.SignedCurve25519).
 			Msg("Fetched current OTK count from server")
 		currentOTKCount = resp.OneTimeKeyCounts.SignedCurve25519
+		if currentOTKCount > int(mach.account.Internal.MaxNumberOfOneTimeKeys()) && mach.otkRepairStarted.CompareAndSwap(false, true) {
+			log.Warn().
+				Int("server_count", currentOTKCount).
+				Msg("Server has more one-time keys than the account can store, repairing")
+			go func() {
+				err := mach.RepairOneTimeKeys(mach.backgroundCtx)
+				if err != nil {
+					log.Err(err).Msg("Failed to repair one-time keys")
+				}
+			}()
+			return nil
+		}
 	}
 	var deviceKeys *mautrix.DeviceKeys
 	if !mach.account.Shared {
@@ -914,6 +934,77 @@ func (mach *OlmMachine) ShareKeys(ctx context.Context, currentOTKCount int) erro
 	mach.account.Internal.MarkKeysAsPublished()
 	mach.account.Shared = true
 	return mach.saveAccount(ctx)
+}
+
+func (mach *OlmMachine) RepairOneTimeKeys(ctx context.Context) error {
+	log := mach.Log.With().Str("action", "repair otks").Logger()
+	ctx = log.WithContext(ctx)
+	if mach.repairingOTKs.Swap(true) {
+		return fmt.Errorf("already repairing one-time keys")
+	}
+	onDone := sync.OnceFunc(func() {
+		mach.repairingOTKs.Store(false)
+		mach.otkUploadLock.Unlock()
+	})
+	mach.otkUploadLock.Lock()
+	defer onDone()
+	resp, err := mach.Client.UploadKeys(ctx, &mautrix.ReqUploadKeys{})
+	if err != nil {
+		return fmt.Errorf("failed to check current OTK counts: %w", err)
+	}
+	count := resp.OneTimeKeyCounts.SignedCurve25519
+	if count == 0 {
+		log.Debug().Msg("No one-time keys on server, no need to repair")
+		return nil
+	}
+	log.Debug().
+		Int("server_count", count).
+		Msg("Claiming potentially broken one-time keys on server")
+	claimedInvalidSig := 0
+	claimedOKSig := 0
+	errorCount := 0
+	for count > 0 {
+		claim, err := mach.Client.ClaimKeys(ctx, &mautrix.ReqClaimKeys{
+			OneTimeKeys: mautrix.OneTimeKeysRequest{
+				mach.Client.UserID: {mach.Client.DeviceID: id.KeyAlgorithmSignedCurve25519},
+			},
+		})
+		if err != nil {
+			errorCount++
+			if errorCount >= 20 {
+				return fmt.Errorf("failed to claim one-time keys for repair after %d attempts: %w", errorCount, err)
+			}
+			log.Err(err).Msg("Failed to claim one-time key for repair")
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(errorCount*2) * time.Second):
+			}
+			continue
+		} else if claimed, ok := claim.OneTimeKeys[mach.Client.UserID][mach.Client.DeviceID]; !ok {
+			log.Warn().Msg("Claim didn't return a key")
+			break
+		} else {
+			log.Debug().Any("claimed_keys", claimed).Msg("Claimed own key")
+			for keyID, key := range claimed {
+				if ok, err = signatures.VerifySignatureJSON(&key, mach.Client.UserID, mach.Client.DeviceID.String(), mach.OwnIdentity().SigningKey); err != nil {
+					log.Warn().Err(err).Stringer("key_id", keyID).Msg("Failed to verify signature of claimed key")
+				} else if !ok {
+					claimedInvalidSig++
+				} else {
+					claimedOKSig++
+				}
+			}
+		}
+		errorCount = 0
+		count--
+	}
+	log.Info().
+		Int("invalid_signatures", claimedInvalidSig).
+		Int("valid_signatures", claimedOKSig).
+		Msg("Finished claiming potentially broken one-time keys")
+	onDone()
+	return mach.ShareKeys(ctx, -1)
 }
 
 func (mach *OlmMachine) ExpiredKeyDeleteLoop(ctx context.Context) {
